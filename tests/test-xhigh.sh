@@ -29,6 +29,10 @@ assert_equal "$(point_in_bounds "$(ui_value close)")" '620 1386'
 assert_equal "$(next_xhigh_position pro 725)" 675
 assert_equal "$(next_xhigh_position lower 725)" 775
 if next_xhigh_position lower 775; then fail 'advanced toward Pro'; fi
+assert_equal "$(default_xhigh_x 1240)" 825
+assert_equal "$(next_xhigh_x pro 825 1240)" 769
+assert_equal "$(next_xhigh_x lower 825 1240)" 868
+if next_xhigh_x lower 910 1240; then fail 'xhigh_x advanced into Pro zone'; fi
 if printf '%s' "${slider_xml%</hierarchy>}" | parse_chatgpt_ui /dev/stdin; then fail 'accepted truncated dump'; fi
 
 dashboard="$(printf '%s\n' "$dashboard_xml" | parse_chatgpt_ui /dev/stdin)"
@@ -37,38 +41,114 @@ dashboard xhigh'
 ui_nodes="$(printf '%s\n' "$dashboard_xml" | sed 's/Extra High/Extra High Pro/' | parse_chatgpt_ui /dev/stdin)"
 assert_equal "$(ui_value effort 3)" pro
 
-# 在生产切换流程中模拟一次误读 Pro、向左补偿、确认极高并收起。
-log_msg() { :; }
-tap_chatgpt() { taps="${taps}$(point_in_bounds "$@"),"; }
-wait_for_chatgpt_ui() {
-    case "$1" in
-        'effort|start|selected') ui_nodes="$home"; return ;;
-        'effort|selected'|dashboard) ui_nodes="$dashboard"; return ;;
-    esac
-    selected_text='6 Pro'
-    if [ "$taps" = '870 2530,825 2465,779 2465,' ] && [ "$stay_pro" = 0 ]; then
-        selected_text='6 极高'
-    fi
-    ui_nodes="$(printf '%s\n' "$slider_xml" | sed "s/6 Pro/$selected_text/" | parse_chatgpt_ui /dev/stdin)"
-}
+# 验证分辨率 + 版本号绑定坐标缓存：同键命中，版本变更自动失效。
+tmp_cache="./_tmp_test_coords.conf"
+trap 'rm -f "$tmp_cache" "${tmp_cache}."*' EXIT
+XHIGH_CACHE_FILE="$tmp_cache"
+mock_ver=2632815
+get_screen_dims() { printf '1240 2772\n'; }
+get_chatgpt_version() { printf '%s\n' "$mock_ver"; }
+load_xhigh_coords
+assert_equal "$CACHED_START_X" ''
+CACHED_START_X=1114; CACHED_START_Y=120
+CACHED_EFFORT_X=687; CACHED_EFFORT_Y=2464
+CACHED_XHIGH_X=825; CACHED_XHIGH_Y=2464
+save_xhigh_coords
+load_xhigh_coords
+assert_equal "$CACHED_START_X:$CACHED_EFFORT_X:$CACHED_XHIGH_X" '1114:687:825'
+mock_ver=2633000
+load_xhigh_coords
+assert_equal "$CACHED_START_X:$CACHED_EFFORT_X:$CACHED_XHIGH_X" '::'
+rm -f "$tmp_cache"
 
+# 在生产切换流程中模拟闪电连点 + 读到 Pro 自动左移 + app_xhigh 快路径防误点。
+log_msg() { :; }
+sleep() { :; }
+wait_for_chatgpt_focus() { return 0; }
+chatgpt_voice_active() { return "$voice_active_rc"; }
+tap_chatgpt_xy() { taps="${taps}$1 $2,"; }
+tap_chatgpt() { taps="${taps}$(point_in_bounds "$@"),"; }
+
+effort_lower_xml='<hierarchy rotation="0"><node index="0" text="" class="android.widget.Button" package="com.openai.chatgpt" content-desc="调整强度。已选择即时。" enabled="true" bounds="[637,2414][737,2514]"/></hierarchy>'
+effort_pro_xml='<hierarchy rotation="0"><node index="0" text="" class="android.widget.Button" package="com.openai.chatgpt" content-desc="调整强度。已选择 Pro。" enabled="true" bounds="[637,2414][737,2514]"/></hierarchy>'
+effort_xhigh_xml='<hierarchy rotation="0"><node index="0" text="" class="android.widget.Button" package="com.openai.chatgpt" content-desc="调整强度。已选择极高。" enabled="true" bounds="[637,2414][737,2514]"/></hierarchy>'
+
+# 1. voice_xhigh 已是 xhigh：零点击
+voice_active_rc=1
+wait_for_chatgpt_ui() {
+    ui_nodes="$(printf '%s\n' "$effort_xhigh_xml" | parse_chatgpt_ui /dev/stdin)"
+}
 taps=''
 ensure_chatgpt_voice_xhigh voice_xhigh
 assert_equal "$taps" ''
+
+# 2. app_xhigh 首次冷路径：点击主页 start 并缓存坐标，进语音已在 xhigh
+rm -f "$tmp_cache"
+ui_step=0
+wait_for_chatgpt_ui() {
+    ui_step=$((ui_step + 1))
+    if [ "$ui_step" -eq 1 ]; then
+        ui_nodes="$home"
+    else
+        ui_nodes="$(printf '%s\n' "$effort_xhigh_xml" | parse_chatgpt_ui /dev/stdin)"
+    fi
+}
+taps=''
 ensure_chatgpt_voice_xhigh app_xhigh
 assert_equal "$taps" '948 120,'
 
-stay_pro=0
+# 3. app_xhigh 二次快路径：命中缓存秒点 948 120，零首次 dump；若语音已活跃则跳过盲点
+wait_for_chatgpt_ui() {
+    ui_nodes="$(printf '%s\n' "$effort_xhigh_xml" | parse_chatgpt_ui /dev/stdin)"
+}
 taps=''
-ui_nodes='effort [820,2480][920,2580] lower'
-ensure_voice_slider_xhigh
-assert_equal "$taps" '870 2530,825 2465,779 2465,620 1386,'
+ensure_chatgpt_voice_xhigh app_xhigh
+assert_equal "$taps" '948 120,'
+voice_active_rc=0
+taps=''
+ensure_chatgpt_voice_xhigh app_xhigh
+assert_equal "$taps" ''
+voice_active_rc=1
 
+# 4. voice_xhigh 闪电连点：首次读到 Pro -> 自动向左微调(769) -> 闭环确认 xhigh
+rm -f "$tmp_cache"
+SCREEN_W=1240; SCREEN_H=2772
+CACHED_EFFORT_X=''; CACHED_EFFORT_Y=''; CACHED_XHIGH_X=''; CACHED_XHIGH_Y=''
+stay_pro=0
+wait_for_chatgpt_ui() {
+    case "$taps" in
+        *'769 2464'*)
+            if [ "$stay_pro" = 0 ]; then
+                ui_nodes="$(printf '%s\n' "$effort_xhigh_xml" | parse_chatgpt_ui /dev/stdin)"
+            else
+                ui_nodes="$(printf '%s\n' "$effort_pro_xml" | parse_chatgpt_ui /dev/stdin)"
+            fi
+            ;;
+        *'825 2464'*)
+            ui_nodes="$(printf '%s\n' "$effort_pro_xml" | parse_chatgpt_ui /dev/stdin)"
+            ;;
+        *)
+            ui_nodes="$(printf '%s\n' "$effort_lower_xml" | parse_chatgpt_ui /dev/stdin)"
+            ;;
+    esac
+}
+taps=''
+ui_nodes="$(printf '%s\n' "$effort_lower_xml" | parse_chatgpt_ui /dev/stdin)"
+ensure_voice_slider_xhigh 0
+assert_equal "$taps" '687 2464,825 2464,620 1964,687 2464,769 2464,620 1964,'
+assert_equal "$CACHED_XHIGH_X" '769'
+
+# 5. 若一直停在 Pro，必须返回失败而不是误报成功
+rm -f "$tmp_cache"
+CACHED_EFFORT_X=''; CACHED_EFFORT_Y=''; CACHED_XHIGH_X=''; CACHED_XHIGH_Y=''
 stay_pro=1
 taps=''
-ui_nodes='effort [820,2480][920,2580] lower'
-if ensure_voice_slider_xhigh; then fail 'reported success while Pro remained'; fi
-assert_equal "$taps" '870 2530,825 2465,779 2465,734 2465,688 2465,'
+ui_nodes="$(printf '%s\n' "$effort_lower_xml" | parse_chatgpt_ui /dev/stdin)"
+if ensure_voice_slider_xhigh 0; then fail 'reported success while Pro remained'; fi
+case "$taps" in
+    *'825 2464'*'769 2464'*'713 2464'*) ;;
+    *) fail "unexpected Pro fallback sequence: $taps" ;;
+esac
 
 # 测试原厂/无安全凭据时也依赖窗口策略检查，以挡住滑动锁屏。
 dumpsys() {
@@ -87,4 +167,4 @@ showing=false
 wakefulness=Asleep
 if screen_is_unlocked; then fail 'allowed asleep screen'; fi
 
-printf 'PASS: single-line XML, coordinates, xhigh/Pro feedback, lock-screen checks\n'
+printf 'PASS: single-line XML, coordinates, cache invalidation, flash xhigh/Pro feedback, lock-screen checks\n'

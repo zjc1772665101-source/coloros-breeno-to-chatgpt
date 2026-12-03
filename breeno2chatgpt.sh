@@ -38,6 +38,7 @@ LOG_FILE="/data/local/tmp/breeno2chatgpt.log"
 CONF_FILE="/data/local/tmp/breeno2chatgpt.conf"
 XHIGH_PID_FILE="/data/local/tmp/breeno2chatgpt.xhigh.pid"
 XHIGH_UI_FILE="/data/local/tmp/breeno2chatgpt.ui.xml"
+XHIGH_CACHE_FILE="/data/local/tmp/breeno2chatgpt.coords.conf"
 
 load_conf() {
     VOICE_XHIGH_MODE="$DEFAULT_VOICE_XHIGH_MODE"
@@ -233,6 +234,140 @@ next_xhigh_position() {
     esac
 }
 
+get_screen_dims() {
+    wm size 2>/dev/null | awk '
+        /(Override|Physical) size:[[:space:]]*[0-9]+x[0-9]+/ {
+            sub(/^.*size:[[:space:]]*/, "")
+            sub(/[^0-9x].*$/, "")
+            split($0, d, "x")
+            w = d[1]; h = d[2]
+        }
+        END { if (w > 0 && h > 0) print w, h; else exit 1 }
+    '
+}
+
+get_chatgpt_version() {
+    dumpsys package com.openai.chatgpt 2>/dev/null | awk '
+        /versionCode=/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^versionCode=[0-9]+$/) {
+                    sub(/^versionCode=/, "", $i)
+                    print $i
+                    exit
+                }
+            }
+        }
+    '
+}
+
+is_valid_coord() {
+    [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ] && [ -n "$4" ] || return 1
+    case "$1$2$3$4" in
+        *[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -gt 0 ] && [ "$1" -lt "$3" ] && [ "$2" -gt 0 ] && [ "$2" -lt "$4" ]
+}
+
+load_xhigh_coords() {
+    dims="$(get_screen_dims 2>/dev/null || printf '1240 2772')"
+    set -- $dims
+    SCREEN_W="${1:-1240}"
+    SCREEN_H="${2:-2772}"
+    chatgpt_ver="$(get_chatgpt_version 2>/dev/null || printf '0')"
+    COORDS_KEY="${SCREEN_W}x${SCREEN_H}:${chatgpt_ver:-0}"
+    CACHED_START_X=""
+    CACHED_START_Y=""
+    CACHED_EFFORT_X=""
+    CACHED_EFFORT_Y=""
+    CACHED_XHIGH_X=""
+    CACHED_XHIGH_Y=""
+    if [ -f "$XHIGH_CACHE_FILE" ]; then
+        SAVED_COORDS_KEY=""
+        . "$XHIGH_CACHE_FILE" 2>/dev/null || true
+        if [ "$SAVED_COORDS_KEY" != "$COORDS_KEY" ]; then
+            CACHED_START_X=""
+            CACHED_START_Y=""
+            CACHED_EFFORT_X=""
+            CACHED_EFFORT_Y=""
+            CACHED_XHIGH_X=""
+            CACHED_XHIGH_Y=""
+        fi
+    fi
+    is_valid_coord "$CACHED_START_X" "$CACHED_START_Y" "$SCREEN_W" "$SCREEN_H" || { CACHED_START_X=""; CACHED_START_Y=""; }
+    is_valid_coord "$CACHED_EFFORT_X" "$CACHED_EFFORT_Y" "$SCREEN_W" "$SCREEN_H" || { CACHED_EFFORT_X=""; CACHED_EFFORT_Y=""; }
+    is_valid_coord "$CACHED_XHIGH_X" "$CACHED_XHIGH_Y" "$SCREEN_W" "$SCREEN_H" || { CACHED_XHIGH_X=""; CACHED_XHIGH_Y=""; }
+}
+
+save_xhigh_coords() {
+    [ -n "${COORDS_KEY:-}" ] || return 0
+    printf 'SAVED_COORDS_KEY="%s"\nCACHED_START_X="%s"\nCACHED_START_Y="%s"\nCACHED_EFFORT_X="%s"\nCACHED_EFFORT_Y="%s"\nCACHED_XHIGH_X="%s"\nCACHED_XHIGH_Y="%s"\n' \
+        "$COORDS_KEY" "$CACHED_START_X" "$CACHED_START_Y" "$CACHED_EFFORT_X" "$CACHED_EFFORT_Y" "$CACHED_XHIGH_X" "$CACHED_XHIGH_Y" \
+        > "${XHIGH_CACHE_FILE}.$$" 2>/dev/null && mv -f "${XHIGH_CACHE_FILE}.$$" "$XHIGH_CACHE_FILE" 2>/dev/null || true
+}
+
+cache_bounds_point() {
+    pt="$(point_in_bounds "$2")" || return 1
+    set -- "$1" $pt
+    case "$1" in
+        start)
+            CACHED_START_X="$2"
+            CACHED_START_Y="$3"
+            ;;
+        effort)
+            CACHED_EFFORT_X="$2"
+            CACHED_EFFORT_Y="$3"
+            ;;
+        *) return 1 ;;
+    esac
+    save_xhigh_coords
+}
+
+default_xhigh_x() {
+    printf '%s\n' "$(( (${1:-1240} * 665 + 500) / 1000 ))"
+}
+
+next_xhigh_x() {
+    level_kind="$1"
+    cur_x="$2"
+    w="${3:-1240}"
+    min_x=$(( w * 520 / 1000 ))
+    max_x=$(( w * 740 / 1000 ))
+    step_left=$(( (w * 45 + 500) / 1000 ))
+    step_right=$(( (w * 35 + 500) / 1000 ))
+    case "$level_kind" in
+        pro)
+            new_x=$(( cur_x - step_left ))
+            [ "$new_x" -ge "$min_x" ] && printf '%s\n' "$new_x"
+            ;;
+        lower)
+            new_x=$(( cur_x + step_right ))
+            [ "$new_x" -le "$max_x" ] && printf '%s\n' "$new_x"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+chatgpt_is_focused() {
+    dumpsys -t 1 window displays 2>/dev/null | awk '
+        /Display: mDisplayId=/ { main_display = /mDisplayId=0([[:space:]]|$)/ }
+        main_display && /^[[:space:]]*mCurrentFocus=.*[[:space:]]com\.openai\.chatgpt\// { focused = 1 }
+        END { exit !focused }
+    '
+}
+
+wait_for_chatgpt_focus() {
+    focus_deadline=$(( $(xhigh_now) + ${1:-400} ))
+    while xhigh_owned && [ "$(xhigh_now)" -lt "$focus_deadline" ]; do
+        chatgpt_is_focused && return 0
+        sleep 0.08
+    done
+    return 1
+}
+
+chatgpt_voice_active() {
+    dumpsys -t 1 activity services com.openai.chatgpt 2>/dev/null | grep -q 'VoiceModeForegroundService'
+}
+
 xhigh_owned() {
     IFS= read -r owner_pid 2>/dev/null < "$XHIGH_PID_FILE" && [ "$owner_pid" = "$$" ]
 }
@@ -301,76 +436,168 @@ ui_value() {
     printf '%s\n' "$ui_nodes" | awk -v key="$1" -v col="${2:-2}" '$1 == key { print $col; exit }'
 }
 
+tap_chatgpt_xy() {
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    case "$1$2" in
+        *[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -gt 0 ] && [ "$2" -gt 0 ] || return 1
+    screen_is_unlocked && chatgpt_is_focused && xhigh_owned || return 1
+    input -d 0 tap "$1" "$2"
+}
+
 tap_chatgpt() {
     tap_point="$(point_in_bounds "$@")" || return 1
-    screen_is_unlocked &&
-        dumpsys -t 1 window displays 2>/dev/null | awk '
-            /Display: mDisplayId=/ { main_display = /mDisplayId=0([[:space:]]|$)/ }
-            main_display && /^[[:space:]]*mCurrentFocus=.*[[:space:]]com\.openai\.chatgpt\// { focused = 1 }
-            END { exit !focused }
-        ' &&
-        xhigh_owned || return 1
-    # point_in_bounds 只返回两个校验过的整数。
-    input -d 0 tap $tap_point
+    set -- $tap_point
+    tap_chatgpt_xy "$1" "$2"
+}
+
+flash_tap_slider_xhigh() {
+    ex="$1"
+    ey="$2"
+    tx="$3"
+    ty="$4"
+    close_x=$(( ${SCREEN_W:-1240} / 2 ))
+    close_y=$(( ty - 500 ))
+    [ "$close_y" -le 200 ] && close_y=$(( ty / 2 ))
+    tap_chatgpt_xy "$ex" "$ey" || return 1
+    sleep 0.38
+    tap_chatgpt_xy "$tx" "$ty" || return 1
+    sleep 0.25
+    tap_chatgpt_xy "$close_x" "$close_y" || return 1
+    sleep 0.25
 }
 
 ensure_voice_slider_xhigh() {
-    slider_bounds="$(ui_value slider)"
-    if [ -z "$slider_bounds" ]; then
+    fast_try="${1:-0}"
+    screen_w="${SCREEN_W:-1240}"
+    effort_bounds="$(ui_value effort)"
+    if [ "$fast_try" = "0" ] && [ -n "$effort_bounds" ]; then
+        cache_bounds_point effort "$effort_bounds" >/dev/null 2>&1 || true
         if [ "$(ui_value effort 3)" = "xhigh" ]; then
             log_msg "ChatGPT 语音已在 6 极高"
             return 0
         fi
-        log_msg "检测到语音强度=$(ui_value effort 3)，点开滑块切至 6 极高"
-        tap_chatgpt "$(ui_value effort)" || return 1
-        sleep 0.35
-    fi
-    if [ -z "$(ui_value selected)" ]; then
-        wait_for_chatgpt_ui 'selected' 1200 || { log_msg "等待滑块档位文字超时"; return 1; }
     fi
 
-    position=725
-    # 滑块原先就在 Pro 时，直接点第 4 格向左回退。
-    attempts=0
-    while [ "$(ui_value selected)" != "xhigh" ] && [ "$attempts" -lt 4 ]; do
-        tap_chatgpt "$(ui_value slider)" "$position" || return 1
-        sleep 0.35
-        attempts=$((attempts + 1))
-        wait_for_chatgpt_ui 'selected' 1200 || { log_msg "滑块点击后回读档位超时(pos=$position)"; return 1; }
-        selected_level="$(ui_value selected)"
-        if [ "$selected_level" = "xhigh" ]; then
-            break
+    target_x="${CACHED_XHIGH_X:-$(default_xhigh_x "$screen_w")}"
+    if [ "$fast_try" = "1" ] && [ -n "$CACHED_EFFORT_X" ] && [ -n "$CACHED_EFFORT_Y" ]; then
+        target_y="${CACHED_XHIGH_Y:-$CACHED_EFFORT_Y}"
+        log_msg "走秒切快路径：闪电点选第 4 格 (${target_x},${target_y})"
+        flash_tap_slider_xhigh "$CACHED_EFFORT_X" "$CACHED_EFFORT_Y" "$target_x" "$target_y" || return 1
+        if wait_for_chatgpt_ui 'effort' 1000; then
+            effort_bounds="$(ui_value effort)"
+            cache_bounds_point effort "$effort_bounds" >/dev/null 2>&1 || true
+            if [ "$(ui_value effort 3)" = "xhigh" ]; then
+                CACHED_XHIGH_X="$target_x"
+                CACHED_XHIGH_Y="$target_y"
+                save_xhigh_coords
+                log_msg "ChatGPT 语音已切换到 6 极高（秒切命中）"
+                return 0
+            fi
+            log_msg "快路径校验为 $(ui_value effort 3)，进入闭环微调"
+        else
+            log_msg "快路径校验等待强度按钮超时，转入常规识别"
         fi
-        [ "$selected_level" != "pro" ] || log_msg "ChatGPT 语音读到 Pro，向左回退"
-        position="$(next_xhigh_position "$selected_level" "$position")" || return 1
-    done
-
-    [ "$(ui_value selected)" = "xhigh" ] || return 1
-    close_bounds="$(ui_value close)"
-    if [ -n "$close_bounds" ]; then
-        tap_chatgpt "$close_bounds" || return 1
-    else
-        tap_chatgpt "$(ui_value slider)" above || return 1
     fi
-    sleep 0.35
-    wait_for_chatgpt_ui 'dashboard' 1200 && [ "$(ui_value dashboard)" = "xhigh" ] || { log_msg "滑块收起后确认极高超时"; return 1; }
-    log_msg "ChatGPT 语音已切换到 6 极高"
+
+    if [ -z "$(ui_value effort)" ]; then
+        wait_for_chatgpt_ui 'effort' 1200 || { log_msg "等待语音强度按钮加载超时"; return 1; }
+    fi
+    effort_bounds="$(ui_value effort)"
+    cache_bounds_point effort "$effort_bounds" >/dev/null 2>&1 || true
+    effort_pt="$(point_in_bounds "$effort_bounds")" || return 1
+    set -- $effort_pt
+    ex="$1"
+    ey="$2"
+    effort_level="$(ui_value effort 3)"
+    if [ "$effort_level" = "xhigh" ]; then
+        log_msg "ChatGPT 语音已在 6 极高"
+        return 0
+    fi
+
+    # 若快路径刚读到 Pro，立刻先向左回退一步再重切；否则先用基准/缓存第 4 格位置。
+    if [ "$effort_level" = "pro" ]; then
+        log_msg "ChatGPT 语音读到 Pro，向左微调重试"
+        target_x="$(next_xhigh_x pro "$target_x" "$screen_w")" || return 1
+    fi
+
+    attempts=0
+    while [ "$attempts" -lt 3 ]; do
+        log_msg "检测到语音强度=${effort_level}，闪电切至 6 极高 (try=$((attempts + 1)), x=${target_x})"
+        flash_tap_slider_xhigh "$ex" "$ey" "$target_x" "$ey" || return 1
+        attempts=$((attempts + 1))
+        wait_for_chatgpt_ui 'effort' 1000 || { log_msg "闪电切档后回读强度按钮超时"; return 1; }
+        effort_bounds="$(ui_value effort)"
+        cache_bounds_point effort "$effort_bounds" >/dev/null 2>&1 || true
+        effort_pt="$(point_in_bounds "$effort_bounds")" || return 1
+        set -- $effort_pt
+        ex="$1"
+        ey="$2"
+        effort_level="$(ui_value effort 3)"
+        if [ "$effort_level" = "xhigh" ]; then
+            CACHED_XHIGH_X="$target_x"
+            CACHED_XHIGH_Y="$ey"
+            save_xhigh_coords
+            log_msg "ChatGPT 语音已切换到 6 极高"
+            return 0
+        fi
+        if [ "$effort_level" = "pro" ]; then
+            log_msg "ChatGPT 语音读到 Pro，向左微调重试"
+        fi
+        target_x="$(next_xhigh_x "$effort_level" "$target_x" "$screen_w")" || return 1
+    done
+    return 1
 }
 
 ensure_chatgpt_voice_xhigh() {
+    load_xhigh_coords
+    wait_for_chatgpt_focus 400 || true
     if [ "$1" = "app_xhigh" ]; then
-        sleep 0.6
-        wait_for_chatgpt_ui 'effort|start|selected' 1200 || { log_msg "等待 ChatGPT 主页或语音界面超时"; return 1; }
-        if [ -z "$(ui_value slider)" ] && [ -z "$(ui_value effort)" ]; then
+        if ! chatgpt_voice_active && [ -n "$CACHED_START_X" ] && [ -n "$CACHED_START_Y" ]; then
+            sleep 0.25
+            if tap_chatgpt_xy "$CACHED_START_X" "$CACHED_START_Y"; then
+                log_msg "首轮极速点击主页语音入口 (${CACHED_START_X},${CACHED_START_Y})"
+                sleep 1.1
+                if wait_for_chatgpt_ui 'effort|start' 1000; then
+                    if [ -n "$(ui_value effort)" ]; then
+                        ensure_voice_slider_xhigh 0
+                        return $?
+                    fi
+                    if [ -n "$(ui_value start)" ]; then
+                        log_msg "主页首帧未就绪，使用实时坐标补点开始语音"
+                        cache_bounds_point start "$(ui_value start)" >/dev/null 2>&1 || true
+                        tap_chatgpt "$(ui_value start)" || return 1
+                        sleep 1.0
+                        wait_for_chatgpt_ui 'effort' 1200 || { log_msg "补点开始语音后等待强度按钮超时"; return 1; }
+                        ensure_voice_slider_xhigh 0
+                        return $?
+                    fi
+                fi
+            fi
+        fi
+
+        sleep 0.4
+        wait_for_chatgpt_ui 'effort|start' 1200 || { log_msg "等待 ChatGPT 主页或语音界面超时"; return 1; }
+        if [ -z "$(ui_value effort)" ]; then
+            cache_bounds_point start "$(ui_value start)" >/dev/null 2>&1 || true
             tap_chatgpt "$(ui_value start)" || return 1
             sleep 1.0
-            wait_for_chatgpt_ui 'effort|selected' 1400 || { log_msg "点击开始语音后等待强度按钮超时"; return 1; }
+            wait_for_chatgpt_ui 'effort' 1200 || { log_msg "点击开始语音后等待强度按钮超时"; return 1; }
         fi
-    else
-        sleep 1.2
-        wait_for_chatgpt_ui 'effort|selected' 1400 || { log_msg "等待 /voice 强度按钮加载超时"; return 1; }
+        ensure_voice_slider_xhigh 0
+        return $?
     fi
-    ensure_voice_slider_xhigh
+
+    # voice_xhigh（秒开再切）：有缓存直接走闪电快路径，首次则先识别 effort 再闪电切并缓存。
+    if [ -n "$CACHED_EFFORT_X" ] && [ -n "$CACHED_EFFORT_Y" ]; then
+        sleep 1.0
+        ensure_voice_slider_xhigh 1
+        return $?
+    fi
+    sleep 1.0
+    wait_for_chatgpt_ui 'effort' 1200 || { log_msg "等待 /voice 强度按钮加载超时"; return 1; }
+    ensure_voice_slider_xhigh 0
 }
 
 run_xhigh_worker() {
