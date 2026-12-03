@@ -317,7 +317,7 @@ function makeTrueLiquidGlass(hostView, radiusDp, kindVal, getDark, getHasBg) {
                     shader.setFloatUniform("uTime", lgClock);
                     shader.setFloatUniform("uDark", getDark() ? 1.0 : 0.0);
                     shader.setFloatUniform("uHasBg", useBg ? 1.0 : 0.0);
-                    shader.setFloatUniform("uBlurRad", bgBlurLevel === 0 ? 8.0 : (bgBlurLevel === 1 ? 18.0 : 32.0));
+                    shader.setFloatUniform("uBlurRad", glassBlurLevel === 0 ? 4.0 : (glassBlurLevel === 1 ? 12.0 : 24.0));
                     shader.setFloatUniform("uKind", kindVal);
                     paint.setShader(shader);
                     canvas.drawRect(0, 0, w, h, paint);
@@ -569,7 +569,7 @@ ui.layout(
 const lgStore = storages.create("true_optical_glass_ui");
 let isDarkTheme = lgStore.get("darkMode", true);
 let customBgPath = lgStore.get("bgPath", "");
-let bgBlurLevel = lgStore.get("bgBlur", 1); // 0=清晰原图, 1=轻柔焦, 2=深柔焦
+let glassBlurLevel = lgStore.get("glassBlur", 1); // 0=极清透, 1=轻磨砂(推荐), 2=奶油柔焦（底层壁纸永远保持清晰原图）
 
 const getDark = () => isDarkTheme;
 const getHasBg = () => !!(customBgPath && files.exists(customBgPath));
@@ -673,19 +673,13 @@ function applyBackgroundImage() {
 
 function applyBgBlurAndScrim() {
     if (!getHasBg()) return;
+    // 底层背景图始终保持 100% 清晰原图，不做全局模糊（仅在液态玻璃卡片内部做光学折射柔焦）
     try {
         if (LGBuild.VERSION.SDK_INT >= 31) {
-            if (bgBlurLevel === 0) {
-                ui.bg_image.setRenderEffect(null);
-            } else {
-                const rad = bgBlurLevel === 1 ? 14.0 : 42.0;
-                ui.bg_image.setRenderEffect(
-                    android.graphics.RenderEffect.createBlurEffect(rad, rad, LGShader.TileMode.CLAMP)
-                );
-            }
+            ui.bg_image.setRenderEffect(null);
         }
     } catch (e) {}
-    const scrimHex = isDarkTheme ? "#1406080E" : "#0CFFFFFF";
+    const scrimHex = isDarkTheme ? "#1206080E" : "#08FFFFFF";
     ui.bg_scrim.setBackgroundColor(LGColor.parseColor(scrimHex));
 }
 
@@ -752,20 +746,20 @@ function openGalleryPicker() {
 }
 
 function showBackgroundMenu() {
-    const blurNames = ["清晰原图", "轻柔焦 (推荐)", "深柔焦"];
+    const blurNames = ["极清透", "轻磨砂 (推荐)", "奶油柔焦"];
     const items = [
-        "从手机相册选择背景图片",
-        "背景柔焦程度：当前「" + blurNames[bgBlurLevel] + "」",
+        "从手机相册选择背景图片（原图不模糊）",
+        "玻璃卡片折射柔焦：当前「" + blurNames[glassBlurLevel] + "」",
         "恢复默认纯净单色背景"
     ];
     dialogs.select("自定义液态玻璃背景", items).then(idx => {
         if (idx === 0) {
             openGalleryPicker();
         } else if (idx === 1) {
-            bgBlurLevel = (bgBlurLevel + 1) % 3;
-            lgStore.put("bgBlur", bgBlurLevel);
-            applyBackgroundImage();
-            toast("已切换：" + blurNames[bgBlurLevel]);
+            glassBlurLevel = (glassBlurLevel + 1) % 3;
+            lgStore.put("glassBlur", glassBlurLevel);
+            invalidateAllOptical();
+            toast("玻璃柔焦已切换：" + blurNames[glassBlurLevel]);
         } else if (idx === 2) {
             customBgPath = "";
             lgStore.put("bgPath", "");
