@@ -86,15 +86,16 @@ const AGSL_BACKDROP = [
     "}"
 ].join("\n");
 
-// ---------- AGSL 2：超薄平整无框现代液态玻璃（零投影、零凸起、零白边 + 焦散 + 体散射 + 壁纸折射） ----------
+// ---------- AGSL 2：超薄平整无框现代液态玻璃（高清纹理 + GPU 13点圆盘丝滑高斯模糊 + Snell 折射 + 焦散） ----------
 const AGSL_TRUE_LIQUID_GLASS = [
-    "uniform shader uBgTex;",    // 自定义壁纸柔焦采样层（无壁纸时绑定 2x2 占位）
+    "uniform shader uBgTex;",    // 高清壁纸采样层（无马赛克）
     "uniform float2 uRes;",      // 当前卡片宽高
     "uniform float2 uOffset;",   // 当前卡片相对屏幕左上角的实时坐标（滚动同步）
     "uniform float uRadius;",    // 超大连续圆角半径
     "uniform float uTime;",
     "uniform float uDark;",      // 1=深色曜石, 0=浅色晨雾
     "uniform float uHasBg;",     // 1=壁纸折射模式, 0=纯净单色空间
+    "uniform float uBlurRad;",   // GPU 丝滑模糊半径（px，0 马赛克）
     "uniform float uKind;",      // 0=子磁贴未选, 1=主玻璃卡, 2=玻璃选中态, 3=主控激活胶囊
 
     "float sdRoundBox(float2 p, float2 b, float r) {",
@@ -108,6 +109,26 @@ const AGSL_TRUE_LIQUID_GLASS = [
     "  float b = cos(p.y * 2.2 - t * 0.28 + sin(p.x * 1.6 + t * 0.22));",
     "  float v = 1.0 - abs(a + b) * 0.5;",
     "  return pow(clamp(v, 0.0, 1.0), 3.8);",
+    "}",
+
+    // 13 点双圈高斯圆盘采样（对高清壁纸实时奶油柔焦，彻底杜绝马赛克）
+    "float3 sampleSmoothBg(float2 pos, float rad) {",
+    "  float3 sum = uBgTex.eval(pos).rgb * 0.20;",
+    "  float r1 = rad * 0.52;",
+    "  float r2 = rad;",
+    "  sum += uBgTex.eval(pos + float2( r1,  0.0)).rgb * 0.08;",
+    "  sum += uBgTex.eval(pos + float2(-r1,  0.0)).rgb * 0.08;",
+    "  sum += uBgTex.eval(pos + float2( 0.0,  r1)).rgb * 0.08;",
+    "  sum += uBgTex.eval(pos + float2( 0.0, -r1)).rgb * 0.08;",
+    "  sum += uBgTex.eval(pos + float2( r2 * 0.707,  r2 * 0.707)).rgb * 0.06;",
+    "  sum += uBgTex.eval(pos + float2(-r2 * 0.707,  r2 * 0.707)).rgb * 0.06;",
+    "  sum += uBgTex.eval(pos + float2( r2 * 0.707, -r2 * 0.707)).rgb * 0.06;",
+    "  sum += uBgTex.eval(pos + float2(-r2 * 0.707, -r2 * 0.707)).rgb * 0.06;",
+    "  sum += uBgTex.eval(pos + float2( r2,  0.0)).rgb * 0.06;",
+    "  sum += uBgTex.eval(pos + float2(-r2,  0.0)).rgb * 0.06;",
+    "  sum += uBgTex.eval(pos + float2( 0.0,  r2)).rgb * 0.06;",
+    "  sum += uBgTex.eval(pos + float2( 0.0, -r2)).rgb * 0.06;",
+    "  return sum;",
     "}",
 
     "half4 main(float2 fragCoord) {",
@@ -124,9 +145,9 @@ const AGSL_TRUE_LIQUID_GLASS = [
     "  float2 uvAspect = fragCoord / max(uRes.x, uRes.y);",
     "  float drift = 0.06 * sin(uTime * 0.22);",
 
-    // 1) 超薄平面斜向柔光掠过（Flat Specular Sweep，完全平整现代感，绝无凸起枕头感）
+    // 1) 超薄平面斜向柔光掠过（完全平整现代感）
     "  float sweep = exp(-pow((uv.x * 0.75 + uv.y * 0.55 - 0.36 - drift) / 0.42, 2.0));",
-    // 2) 柔和内部体散射（极轻盈漫反射）
+    // 2) 柔和内部体散射
     "  float sss = exp(-length((uv - float2(0.30 + drift, 0.18)) * float2(1.0, 1.35)) * 1.75);",
     // 3) 内部平滑水面焦散光波（离边缘柔滑淡入，不形成边框）
     "  float innerSoft = smoothstep(0.0, -22.0, d);",
@@ -136,7 +157,7 @@ const AGSL_TRUE_LIQUID_GLASS = [
     "  float outAlpha;",
 
     "  if (uHasBg > 0.5) {",
-    // ===== 模式 A：超薄壁纸穿透折射玻璃（轻盈边缘 Snell 折射 + 微量物理色散 + 焦散） =====
+    // ===== 模式 A：高清壁纸穿透折射玻璃（GPU 13点奶油高斯柔焦 + 边缘 Snell 折射 + 微色散） =====
     "    float edgeBand = max(r * 0.65, 22.0);",
     "    float edgeT = clamp(1.0 + d / edgeBand, 0.0, 1.0);",
     "    float e = 2.0;",
@@ -146,24 +167,27 @@ const AGSL_TRUE_LIQUID_GLASS = [
     "    ) + 0.0001);",
 
     "    float2 screenPos = uOffset + fragCoord;",
-    "    float bend = pow(edgeT, 2.4) * (uKind > 0.5 ? 18.0 : 10.0);",
+    "    float bend = pow(edgeT, 2.4) * (uKind > 0.5 ? 16.0 : 9.0);",
     "    float2 refrPos = screenPos - grad * bend;",
-    "    float disp = pow(edgeT, 2.2) * 1.8;",
-    "    half4 sR = uBgTex.eval(refrPos - grad * disp);",
-    "    half4 sG = uBgTex.eval(refrPos);",
-    "    half4 sB = uBgTex.eval(refrPos + grad * disp);",
-    "    float3 refrCol = float3(sR.r, sG.g, sB.b);",
+    "    float blurR = max(uBlurRad, 4.0);",
+    "    float3 baseSample = sampleSmoothBg(refrPos, blurR);",
+
+    // 边缘极细腻物理色散（仅沿梯度偏移 R/B，保留丝滑清晰度）
+    "    float disp = pow(edgeT, 2.2) * 2.0;",
+    "    float rCh = uBgTex.eval(refrPos - grad * disp).r;",
+    "    float bCh = uBgTex.eval(refrPos + grad * disp).b;",
+    "    float3 refrCol = mix(baseSample, float3(rCh, baseSample.g, bCh), clamp(pow(edgeT, 2.0) * 0.45, 0.0, 0.45));",
 
     "    if (uDark > 0.5) {",
-    "      float dim = uKind > 1.5 ? 0.64 : (uKind > 0.5 ? 0.72 : 0.80);",
-    "      float selLift = uKind > 1.5 ? 0.13 : 0.0;",
-    "      outCol = refrCol * dim + float3(0.07, 0.09, 0.13) * (0.14 + 0.10 * uKind)",
-    "             + float3(0.92, 0.96, 1.0) * (sweep * 0.065 + sss * 0.055 + caust * 0.07 + selLift);",
+    "      float dim = uKind > 1.5 ? 0.66 : (uKind > 0.5 ? 0.74 : 0.82);",
+    "      float selLift = uKind > 1.5 ? 0.12 : 0.0;",
+    "      outCol = refrCol * dim + float3(0.07, 0.09, 0.13) * (0.12 + 0.08 * uKind)",
+    "             + float3(0.92, 0.96, 1.0) * (sweep * 0.06 + sss * 0.05 + caust * 0.065 + selLift);",
     "      outAlpha = 0.92;",
     "    } else {",
     "      float lift = uKind > 1.5 ? 0.42 : (uKind > 0.5 ? 0.22 : 0.11);",
     "      outCol = mix(refrCol, float3(0.99, 0.995, 1.0), lift)",
-    "             + float3(1.0) * (sweep * 0.08 + sss * 0.06 + caust * 0.085);",
+    "             + float3(1.0) * (sweep * 0.075 + sss * 0.055 + caust * 0.08);",
     "      outAlpha = 0.92;",
     "    }",
     "  } else {",
@@ -200,11 +224,10 @@ function initDummyShader() {
 }
 initDummyShader();
 
-// 对 Bitmap 做轻量级多轮下采样双线性平滑，生成极丝滑的玻璃穿透模糊纹理（120fps 零卡顿）
-function buildRefractBgShader(srcBmp, screenW, screenH, blurLevel) {
+// 生成高清无马赛克的壁纸折射纹理（保持高清分辨率，模糊由 GPU AGSL 13点高斯圆盘实时完成）
+function buildRefractBgShader(srcBmp, screenW, screenH) {
     if (!srcBmp || screenW <= 0 || screenH <= 0) return null;
     try {
-        // 先按 centerCrop 裁剪缩放到屏幕比例
         const sw = srcBmp.getWidth();
         const sh = srcBmp.getHeight();
         const scale = Math.max(screenW / sw, screenH / sh);
@@ -213,28 +236,11 @@ function buildRefractBgShader(srcBmp, screenW, screenH, blurLevel) {
         const dx = Math.round((screenW - dw) * 0.5);
         const dy = Math.round((screenH - dh) * 0.5);
 
-        // 下采样倍率决定玻璃内部模糊柔和度（高通透微磨砂质感）
-        const down = blurLevel === 0 ? 5 : (blurLevel === 1 ? 10 : 18);
-        const tw = Math.max(32, Math.round(screenW / down));
-        const th = Math.max(32, Math.round(screenH / down));
-
-        const small = LGBitmap.createBitmap(tw, th, LGBitmap.Config.ARGB_8888);
-        const c = new LGCanvas(small);
-        const p = new LGPaint(LGPaint.FILTER_BITMAP_FLAG | LGPaint.ANTI_ALIAS_FLAG);
-        const m = new LGMatrix();
-        m.postScale(scale / down, scale / down);
-        m.postTranslate(dx / down, dy / down);
-        c.drawBitmap(srcBmp, m, p);
-
-        // 二次平滑消除像素块，得到丝绒般柔和的折射底纹
-        const mid = LGBitmap.createScaledBitmap(small, Math.max(16, Math.round(tw * 0.6)), Math.max(16, Math.round(th * 0.6)), true);
-        const smooth = LGBitmap.createScaledBitmap(mid, tw, th, true);
-        small.recycle();
-        mid.recycle();
-
-        const shader = new LGBitmapShader(smooth, LGShader.TileMode.CLAMP, LGShader.TileMode.CLAMP);
+        // 直接以原图高清映射到屏幕坐标系（0 下采样马赛克！）
+        const shader = new LGBitmapShader(srcBmp, LGShader.TileMode.CLAMP, LGShader.TileMode.CLAMP);
         const sm = new LGMatrix();
-        sm.setScale(screenW / tw, screenH / th);
+        sm.postScale(scale, scale);
+        sm.postTranslate(dx, dy);
         shader.setLocalMatrix(sm);
         return shader;
     } catch (e) {
@@ -312,6 +318,7 @@ function makeTrueLiquidGlass(hostView, radiusDp, kindVal, getDark, getHasBg) {
                     shader.setFloatUniform("uTime", lgClock);
                     shader.setFloatUniform("uDark", getDark() ? 1.0 : 0.0);
                     shader.setFloatUniform("uHasBg", useBg ? 1.0 : 0.0);
+                    shader.setFloatUniform("uBlurRad", bgBlurLevel === 0 ? 8.0 : (bgBlurLevel === 1 ? 18.0 : 32.0));
                     shader.setFloatUniform("uKind", kindVal);
                     paint.setShader(shader);
                     canvas.drawRect(0, 0, w, h, paint);
@@ -638,7 +645,7 @@ function applyBackgroundImage() {
             LGBitmapFactory.decodeFile(customBgPath, opts);
             const maxDim = Math.max(opts.outWidth, opts.outHeight);
             opts.inJustDecodeBounds = false;
-            opts.inSampleSize = maxDim > 1600 ? Math.ceil(maxDim / 1400) : 1;
+            opts.inSampleSize = maxDim > 2600 ? Math.ceil(maxDim / 2000) : 1;
             const bmp = LGBitmapFactory.decodeFile(customBgPath, opts);
 
             if (!bmp) {
@@ -652,7 +659,7 @@ function applyBackgroundImage() {
 
             const sw = ui.root_frame.getWidth() > 0 ? ui.root_frame.getWidth() : LG_DM.widthPixels;
             const sh = ui.root_frame.getHeight() > 0 ? ui.root_frame.getHeight() : LG_DM.heightPixels;
-            sharedBgShader = buildRefractBgShader(bmp, sw, sh, bgBlurLevel);
+            sharedBgShader = buildRefractBgShader(bmp, sw, sh);
 
             ui.run(function () {
                 ui.bg_image.setImageBitmap(bmp);
@@ -699,7 +706,7 @@ ui.emitter.on("activity_result", function (reqCode, resCode, data) {
 
             const maxDim = Math.max(bOpts.outWidth, bOpts.outHeight);
             const dOpts = new LGBitmapFactory.Options();
-            dOpts.inSampleSize = maxDim > 1800 ? Math.ceil(maxDim / 1500) : 1;
+            dOpts.inSampleSize = maxDim > 2600 ? Math.ceil(maxDim / 2000) : 1;
             let is2 = resolver.openInputStream(uri);
             const bmp = LGBitmapFactory.decodeStream(is2, null, dOpts);
             is2.close();
