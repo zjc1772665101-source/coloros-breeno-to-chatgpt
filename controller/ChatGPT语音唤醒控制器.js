@@ -90,7 +90,8 @@ const AGSL_BACKDROP = [
 const AGSL_TRUE_LIQUID_GLASS = [
     "uniform shader uBgTex;",    // 高清壁纸采样层（无马赛克）
     "uniform float2 uRes;",      // 当前卡片宽高
-    "uniform float2 uOffset;",   // 当前卡片相对屏幕左上角的实时坐标（滚动同步）
+    "uniform float2 uOffset;",   // 当前卡片相对壁纸左上角的实时坐标（滚动同步）
+    "uniform float2 uScreenRes;",// 壁纸真实全屏像素尺寸（防止边缘 CLAMP 拉丝）
     "uniform float uRadius;",    // 超大连续圆角半径
     "uniform float uTime;",
     "uniform float uDark;",      // 1=深色曜石, 0=浅色晨雾
@@ -182,13 +183,13 @@ const AGSL_TRUE_LIQUID_GLASS = [
 
     "    float2 screenPos = uOffset + fragCoord;",
     "    float bend = pow(edgeT, 2.4) * 16.0;",
-    "    float2 refrPos = screenPos - grad * bend;",
+    "    float2 refrPos = clamp(screenPos - grad * bend, float2(2.0), max(uScreenRes - float2(2.0), float2(4.0)));",
     "    float blurR = max(uBlurRad, 4.0);",
     "    float3 baseSample = sampleSmoothBg(refrPos, blurR);",
 
     "    float disp = pow(edgeT, 2.2) * 2.0;",
-    "    float rCh = uBgTex.eval(refrPos - grad * disp).r;",
-    "    float bCh = uBgTex.eval(refrPos + grad * disp).b;",
+    "    float rCh = uBgTex.eval(clamp(refrPos - grad * disp, float2(2.0), max(uScreenRes - float2(2.0), float2(4.0)))).r;",
+    "    float bCh = uBgTex.eval(clamp(refrPos + grad * disp, float2(2.0), max(uScreenRes - float2(2.0), float2(4.0)))).b;",
     "    float3 refrCol = mix(baseSample, float3(rCh, baseSample.g, bCh), clamp(pow(edgeT, 2.0) * 0.40, 0.0, 0.40));",
 
     // 仅做极轻微纯净色彩保真调光（0 掺白漆！不发白、不发灰）
@@ -224,7 +225,9 @@ const AGSL_TRUE_LIQUID_GLASS = [
 let lgClock = 0.0;
 let liveOpticalDrawables = [];
 let lgAnimator = null;
-let sharedBgShader = null; // 经平滑柔焦后供 AGSL 透镜采样的全屏壁纸 BitmapShader
+let sharedBgShader = null;
+let sharedBgW = LG_DM.widthPixels;
+let sharedBgH = LG_DM.heightPixels;
 let dummyShader = null;
 
 function initDummyShader() {
@@ -314,7 +317,7 @@ function makeTrueLiquidGlass(hostView, radiusDp, kindVal, getDark, getHasBg) {
                     if (useBg && hostView) {
                         try {
                             hostView.getLocationInWindow(loc);
-                            ui.root_frame.getLocationInWindow(rootLoc);
+                            ui.bg_image.getLocationInWindow(rootLoc);
                             ox = LGArray.getInt(loc, 0) - LGArray.getInt(rootLoc, 0);
                             oy = LGArray.getInt(loc, 1) - LGArray.getInt(rootLoc, 1);
                         } catch (e) {}
@@ -323,6 +326,7 @@ function makeTrueLiquidGlass(hostView, radiusDp, kindVal, getDark, getHasBg) {
                     shader.setInputShader("uBgTex", useBg ? sharedBgShader : dummyShader);
                     shader.setFloatUniform("uRes", w, h);
                     shader.setFloatUniform("uOffset", ox, oy);
+                    shader.setFloatUniform("uScreenRes", sharedBgW, sharedBgH);
                     shader.setFloatUniform("uRadius", rPx);
                     shader.setFloatUniform("uTime", lgClock);
                     shader.setFloatUniform("uDark", getDark() ? 1.0 : 0.0);
@@ -666,8 +670,13 @@ function applyBackgroundImage() {
                 return;
             }
 
-            const sw = ui.root_frame.getWidth() > 0 ? ui.root_frame.getWidth() : LG_DM.widthPixels;
-            const sh = ui.root_frame.getHeight() > 0 ? ui.root_frame.getHeight() : LG_DM.heightPixels;
+            // 使用真实的全屏 View 尺寸（含状态栏 2772px，彻底避免底部 139px 越界拉丝）
+            const realDm = new android.util.DisplayMetrics();
+            try { activity.getWindowManager().getDefaultDisplay().getRealMetrics(realDm); } catch (e) {}
+            const sw = ui.root_frame.getWidth() > 0 ? ui.root_frame.getWidth() : (realDm.widthPixels || LG_DM.widthPixels);
+            const sh = ui.root_frame.getHeight() > 0 ? ui.root_frame.getHeight() : (realDm.heightPixels || LG_DM.heightPixels);
+            sharedBgW = sw;
+            sharedBgH = sh;
             sharedBgShader = buildRefractBgShader(bmp, sw, sh);
 
             ui.run(function () {
@@ -675,7 +684,17 @@ function applyBackgroundImage() {
                 ui.bg_image.setVisibility(LGView.VISIBLE);
                 ui.bg_scrim.setVisibility(LGView.VISIBLE);
                 applyBgBlurAndScrim();
-                invalidateAllOptical();
+                // 布局完成后再按 bg_image 精确宽高对齐一次（1:1 零拉丝）
+                ui.root_frame.post(function () {
+                    const rw = ui.bg_image.getWidth();
+                    const rh = ui.bg_image.getHeight();
+                    if (rw > 0 && rh > 0 && (rw !== sharedBgW || rh !== sharedBgH)) {
+                        sharedBgW = rw;
+                        sharedBgH = rh;
+                        sharedBgShader = buildRefractBgShader(bmp, rw, rh);
+                    }
+                    invalidateAllOptical();
+                });
             });
         } catch (e) {}
     });
@@ -858,15 +877,37 @@ function setupEdgeToEdge() {
     } catch (e) {}
 }
 
+function clearDecorStatusBarOverlay() {
+    try {
+        const decor = activity.getWindow().getDecorView();
+        if (decor instanceof android.view.ViewGroup) {
+            for (let i = 0; i < decor.getChildCount(); i++) {
+                const child = decor.getChildAt(i);
+                const cid = child.getId();
+                if (cid === android.R.id.statusBarBackground || cid === android.R.id.navigationBarBackground) {
+                    child.setBackgroundColor(LGColor.TRANSPARENT);
+                    child.setVisibility(LGView.GONE);
+                }
+            }
+        }
+    } catch (e) {}
+}
+
 function applySystemBarIcons(dark) {
     try {
         const win = activity.getWindow();
-        // 同步窗口底色，任何情况下绝不露白条
         win.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(
             LGColor.parseColor(dark ? "#0A0C10" : "#E5E9F0")
         ));
+        win.clearFlags(android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
+        win.addFlags(android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
         win.setStatusBarColor(LGColor.TRANSPARENT);
         win.setNavigationBarColor(LGColor.TRANSPARENT);
+        if (LGBuild.VERSION.SDK_INT >= 29) {
+            win.setStatusBarContrastEnforced(false);
+            win.setNavigationBarContrastEnforced(false);
+        }
+        clearDecorStatusBarOverlay();
         if (LGBuild.VERSION.SDK_INT >= 30) {
             const ctrl = win.getInsetsController();
             if (ctrl) {
@@ -887,6 +928,10 @@ ui.post(function () {
     setupEdgeToEdge();
     applySystemBarIcons(isDarkTheme);
 }, 50);
+ui.post(function () {
+    clearDecorStatusBarOverlay();
+    applySystemBarIcons(isDarkTheme);
+}, 300);
 
 function applyTextTheme() {
     const dark = isDarkTheme;
