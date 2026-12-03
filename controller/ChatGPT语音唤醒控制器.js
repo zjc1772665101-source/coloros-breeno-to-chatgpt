@@ -816,13 +816,15 @@ function stopOpticalClock() {
 ui.emitter.on("destroy", stopOpticalClock);
 events.on("exit", stopOpticalClock);
 
-// 获取系统状态栏高度并开启真全面屏沉浸状态栏（壁纸直通顶边，无黑额头）
+// 彻底接管 AutoJs6 父容器 fitsSystemWindows，让壁纸与单色背景真正铺满到 y=0 最顶端（零白条/零黑条）
 function setupEdgeToEdge() {
     try {
         const win = activity.getWindow();
         if (LGBuild.VERSION.SDK_INT >= 30) {
             win.setDecorFitsSystemWindows(false);
         }
+        win.clearFlags(android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
+        win.addFlags(android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
         win.setStatusBarColor(LGColor.TRANSPARENT);
         win.setNavigationBarColor(LGColor.TRANSPARENT);
         if (LGBuild.VERSION.SDK_INT >= 29) {
@@ -831,8 +833,21 @@ function setupEdgeToEdge() {
         }
     } catch (e) {}
 
-    // 动态读取系统状态栏高度，防止标题栏与状态栏重叠
-    let sbH = dp(34);
+    // 递归清掉 AutoJs6 外层包装容器的 fitsSystemWindows 与 paddingTop，避免露出底层纯白条
+    try {
+        let p = ui.root_frame.getParent();
+        for (let i = 0; i < 6 && p != null; i++) {
+            if (p instanceof android.view.View) {
+                p.setFitsSystemWindows(false);
+                if (p.getPaddingTop() > 0) {
+                    p.setPadding(p.getPaddingLeft(), 0, p.getPaddingRight(), p.getPaddingBottom());
+                }
+            }
+            p = p.getParent();
+        }
+    } catch (e) {}
+
+    let sbH = dp(36);
     try {
         const res = context.getResources();
         const id = res.getIdentifier("status_bar_height", "dimen", "android");
@@ -842,16 +857,16 @@ function setupEdgeToEdge() {
         ui.top_header.setPadding(dp(22), sbH + dp(12), dp(16), dp(8));
     } catch (e) {}
 }
-setupEdgeToEdge();
 
-function applyTextTheme() {
-    const dark = isDarkTheme;
-    const hasBg = getHasBg();
-
-    // Android 11+ 正统 WindowInsetsController 控制状态栏图标黑白（深色=白图标，浅色=黑图标）
+function applySystemBarIcons(dark) {
     try {
         const win = activity.getWindow();
+        // 同步窗口底色，任何情况下绝不露白条
+        win.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(
+            LGColor.parseColor(dark ? "#0A0C10" : "#E5E9F0")
+        ));
         win.setStatusBarColor(LGColor.TRANSPARENT);
+        win.setNavigationBarColor(LGColor.TRANSPARENT);
         if (LGBuild.VERSION.SDK_INT >= 30) {
             const ctrl = win.getInsetsController();
             if (ctrl) {
@@ -866,6 +881,19 @@ function applyTextTheme() {
             decor.setSystemUiVisibility(vis);
         }
     } catch (e) {}
+}
+
+ui.post(function () {
+    setupEdgeToEdge();
+    applySystemBarIcons(isDarkTheme);
+}, 50);
+
+function applyTextTheme() {
+    const dark = isDarkTheme;
+    const hasBg = getHasBg();
+
+    applySystemBarIcons(dark);
+    ui.post(function () { applySystemBarIcons(isDarkTheme); }, 60);
 
     const tPrimary = LGColor.parseColor(dark ? "#F8FAFC" : "#0F172A");
     const tSecond = LGColor.parseColor(dark ? (hasBg ? "#E2E8F0" : "#CBD5E1") : "#334155");
