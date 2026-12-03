@@ -7,9 +7,9 @@
 
 # ---------- 可按需修改的配置项 ----------
 # 拉起模式：
-#   chatgpt_session -> 原生 VoiceInteractionSession 浮层（支持息屏锁屏直接开麦，失败自动回退 /voice）
+#   chatgpt_session -> ChatGPT 原生锁屏 VoiceInteractionSession 浮层（自动同步默认助理，失败回退 /voice）
+#   gemini_session  -> Gemini 原生锁屏 VoiceInteractionSession 浮层（自动同步默认助理，支持息屏开麦）
 #   chatgpt_voice   -> 直接通过官方 /voice 深度链接打开 ChatGPT 全屏语音通话
-#   gemini          -> 备用：切换到 Google / Gemini 语音
 LAUNCH_MODE="chatgpt_session"
 
 # 掐断小布后等待麦克风释放的时间（秒）。如果偶发 ChatGPT 未录到声音，可调至 0.35 ~ 0.45
@@ -59,22 +59,53 @@ is_running() {
     kill -0 "$pid" 2>/dev/null
 }
 
+ensure_assistant_role() {
+    target_pkg="$1"
+    cur_role="$(cmd role get-role-holders android.app.role.ASSISTANT 2>/dev/null)"
+    case "$cur_role" in
+        *"$target_pkg"*)
+            return 0
+            ;;
+        *)
+            log_msg "同步系统默认数字助理 -> $target_pkg"
+            cmd role add-role-holder --user 0 android.app.role.ASSISTANT "$target_pkg" >/dev/null 2>&1
+            sleep 0.4
+            ;;
+    esac
+}
+
+invoke_voice_session() {
+    # 调用 IVoiceInteractionManagerService.showSessionFromSession(
+    #   IBinder token=null, Bundle args=null, int flags=7, String attributionTag=null
+    # )
+    # 注意：String 为 null 在 service call 中必须使用 i32 -1（而非 null）
+    out="$(service call voiceinteraction "$VOICE_SESSION_TX_CODE" null i32 0 i32 7 i32 -1 2>&1)"
+    case "$out" in
+        *"00000000 00000001"*)
+            return 0
+            ;;
+        *)
+            log_msg "原生 VoiceSession 触发未返回 true: $out"
+            return 1
+            ;;
+    esac
+}
+
 launch_target() {
     case "$LAUNCH_MODE" in
         chatgpt_session)
-            # 调用 IVoiceInteractionManagerService.showSessionFromSession(
-            #   IBinder token=null, Bundle args=null, int flags=7, String attributionTag=null
-            # )
-            # 注意：String 为 null 在 service call 中必须使用 i32 -1（而非 null）
-            out="$(service call voiceinteraction "$VOICE_SESSION_TX_CODE" null i32 0 i32 7 i32 -1 2>&1)"
-            case "$out" in
-                *"00000000 00000001"*)
-                    ;;
-                *)
-                    log_msg "原生 VoiceSession 触发未返回 true ($out)，自动回退到 /voice"
-                    am start -a android.intent.action.VIEW -d "https://chatgpt.com/voice" com.openai.chatgpt >/dev/null 2>&1
-                    ;;
-            esac
+            ensure_assistant_role "com.openai.chatgpt"
+            if ! invoke_voice_session; then
+                log_msg "自动回退到 ChatGPT /voice 深度链接"
+                am start -a android.intent.action.VIEW -d "https://chatgpt.com/voice" com.openai.chatgpt >/dev/null 2>&1
+            fi
+            ;;
+        gemini_session|gemini)
+            ensure_assistant_role "com.google.android.googlequicksearchbox"
+            if ! invoke_voice_session; then
+                log_msg "自动回退到 Gemini 主入口"
+                am start -n com.google.android.apps.bard/.shellapp.BardEntryPointActivity >/dev/null 2>&1
+            fi
             ;;
         chatgpt_voice)
             out="$(am start -a android.intent.action.VIEW -d "https://chatgpt.com/voice" com.openai.chatgpt 2>&1)"
@@ -83,15 +114,9 @@ launch_target() {
                 log_msg "拉起 ChatGPT 语音失败(rc=$rc): $out"
             fi
             ;;
-        gemini)
-            out="$(am start -a android.intent.action.VOICE_COMMAND -p com.google.android.googlequicksearchbox 2>&1)"
-            rc=$?
-            if [ "$rc" -ne 0 ]; then
-                log_msg "拉起 Gemini 语音失败(rc=$rc): $out"
-            fi
-            ;;
         *)
-            service call voiceinteraction "$VOICE_SESSION_TX_CODE" null i32 0 i32 7 i32 -1 >/dev/null 2>&1
+            ensure_assistant_role "com.openai.chatgpt"
+            invoke_voice_session >/dev/null 2>&1
             ;;
     esac
 }
@@ -241,6 +266,10 @@ case "${1:-status}" in
         LAUNCH_MODE="${2:-chatgpt_session}"
         [ -n "$3" ] && HANDOFF_DELAY="$3"
         save_conf
+        case "$LAUNCH_MODE" in
+            chatgpt_session) ensure_assistant_role "com.openai.chatgpt" ;;
+            gemini_session|gemini) ensure_assistant_role "com.google.android.googlequicksearchbox" ;;
+        esac
         echo "CONFIG_SAVED: mode=$LAUNCH_MODE delay=$HANDOFF_DELAY power=$INTERCEPT_POWER_LONG_PRESS"
         ;;
     set-power)

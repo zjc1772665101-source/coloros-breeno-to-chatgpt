@@ -2,7 +2,7 @@
 
 **免 Root、100% 源码透明可审计** 的国行 ColorOS（OPPO / 一加 / 真我）AI 语音助理替换方案。
 
-无需解锁 Bootloader、无需安装任何闭源 APK、无需额外常驻麦克风监听：直接复用手机芯片原厂低功耗硬件 DSP 语音唤醒（**“你好小布” / “小布小布”**）与 **长按电源键 0.5 秒**，在 **息屏锁屏** 与 **亮屏解锁** 状态下毫秒级掐断小布助手、释放麦克风，**免解锁直接弹出 ChatGPT 原生语音助理浮层并自动开麦对话**（同时支持一键切换至 Gemini，且不误伤手动点开桌面小布图标）。
+无需解锁 Bootloader、无需安装任何闭源 APK、无需额外常驻麦克风监听：直接复用手机芯片原厂低功耗硬件 DSP 语音唤醒（**“你好小布” / “小布小布”**）与 **长按电源键 0.5 秒**，在 **息屏锁屏** 与 **亮屏解锁** 状态下毫秒级掐断小布助手、释放麦克风，**免解锁直接弹出 ChatGPT 或 Gemini 的系统原生语音助理浮层并自动开麦对话**（支持在手机上一键热切换 ChatGPT ⇄ Gemini，自动同步默认数字助理，且不误伤手动点开桌面小布图标）。
 
 ---
 
@@ -56,7 +56,7 @@ flowchart LR
 | 小布助手 | `com.heytap.speechassist` 13.4.3 |
 | ChatGPT | `com.openai.chatgpt` 1.2026.328 |
 | 权限环境 | **未 Root**，Shizuku v13/v14 (`uid 2000`) + AutoJs6 6.3.0 |
-| 验证结果 | 亮屏解锁语音唤醒 ✅ / 息屏锁屏免解锁直接开麦 ✅ / 长按电源键 ✅ / 手动点小布不误伤 ✅ |
+| 验证结果 | 亮屏解锁语音唤醒 ✅ / 息屏锁屏免解锁直接开麦 ✅ / 长按电源键 ✅ / ChatGPT ⇄ Gemini 一键热切 ✅ / 手动点小布不误伤 ✅ |
 
 > **兼容边界说明**：
 > - 本方案专为 **国行 ColorOS（OPPO / 一加 / 真我）Android 14–16** 设计。
@@ -186,9 +186,9 @@ sh /data/local/tmp/breeno2chatgpt.sh stop                   # 停止守护（恢
 sh /data/local/tmp/breeno2chatgpt.sh restart                # 重启守护
 sh /data/local/tmp/breeno2chatgpt.sh status                 # 查看状态、UID 与最近日志
 sh /data/local/tmp/breeno2chatgpt.sh test                   # 立即模拟触发一次转发
-sh /data/local/tmp/breeno2chatgpt.sh set-mode chatgpt_session 0.25  # 切换模式与延迟（热生效）
-sh /data/local/tmp/breeno2chatgpt.sh set-mode chatgpt_voice         # 切换为 /voice 全屏通话
-sh /data/local/tmp/breeno2chatgpt.sh set-mode gemini                # 临时切换为 Gemini 语音
+sh /data/local/tmp/breeno2chatgpt.sh set-mode chatgpt_session 0.25  # 切至 ChatGPT 原生锁屏浮层（自动同步默认助理）
+sh /data/local/tmp/breeno2chatgpt.sh set-mode gemini_session        # 切至 Gemini 原生锁屏浮层（自动同步默认助理）
+sh /data/local/tmp/breeno2chatgpt.sh set-mode chatgpt_voice         # 切至 ChatGPT /voice 全屏通话
 sh /data/local/tmp/breeno2chatgpt.sh set-power 0                    # 关闭长按电源键拦截（1=开启）
 ```
 

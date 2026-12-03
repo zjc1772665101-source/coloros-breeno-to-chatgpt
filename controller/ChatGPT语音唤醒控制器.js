@@ -41,20 +41,20 @@ function main() {
 
     const modeLabel = curMode === "chatgpt_session"
         ? "ChatGPT锁屏浮层"
-        : (curMode === "chatgpt_voice" ? "ChatGPT全屏通话" : "Gemini语音");
+        : (curMode === "gemini_session" || curMode === "gemini" ? "Gemini锁屏浮层" : "ChatGPT全屏通话");
     const title = (isRunning ? "🟢 运行中" : "⚪ 已关闭")
         + " | " + modeLabel
         + " | 电源键:" + (curPower === "1" ? "开" : "关");
 
     const items = [
-        isRunning ? "⏹ 关闭转发（恢复原厂小布）" : "▶ 开启「你好小布 → ChatGPT」",
+        isRunning ? "⏹ 关闭转发（恢复原厂小布）" : "▶ 开启语音唤醒转发",
         "🔄 重启后台守护进程",
         curPower === "1" ? "🔘 电源键长按唤醒：已开启（点此关闭）" : "🔘 电源键长按唤醒：已关闭（点此开启）",
         "📊 查看运行状态与最近日志",
-        "🧪 立即测试拉起 ChatGPT 语音",
-        "🎙 切换目标：ChatGPT 原生锁屏语音浮层 (推荐)",
+        "🧪 立即测试拉起当前 AI 语音",
+        "🎙 切换目标：ChatGPT 原生锁屏语音浮层",
+        "✨ 切换目标：Gemini 原生锁屏语音浮层",
         "📞 切换目标：ChatGPT 全屏语音通话 (/voice)",
-        "✨ 切换目标：临时切到 Gemini 语音",
         "⏱ 调整麦克风交接延迟 (当前 " + curDelay + "s)"
     ];
 
@@ -82,13 +82,13 @@ function main() {
             runShizuku("sh " + SCRIPT + " test");
             break;
         case 5:
-            showResult("已切换目标", runShizuku("sh " + SCRIPT + " set-mode chatgpt_session"));
+            showResult("已切换至 ChatGPT 锁屏浮层", runShizuku("sh " + SCRIPT + " set-mode chatgpt_session"));
             break;
         case 6:
-            showResult("已切换目标", runShizuku("sh " + SCRIPT + " set-mode chatgpt_voice"));
+            showResult("已切换至 Gemini 锁屏浮层", runShizuku("sh " + SCRIPT + " set-mode gemini_session"));
             break;
         case 7:
-            showResult("已切换目标", runShizuku("sh " + SCRIPT + " set-mode gemini"));
+            showResult("已切换至 ChatGPT 全屏通话", runShizuku("sh " + SCRIPT + " set-mode chatgpt_voice"));
             break;
         case 8: {
             const d = dialogs.rawInput("输入麦克风交接延迟（秒，建议 0.15 ~ 0.45）", curDelay);
