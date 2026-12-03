@@ -421,7 +421,7 @@ ui.layout(
             <horizontal id="top_header" padding="22dp 14dp 16dp 8dp" gravity="center_vertical">
                 <vertical layout_weight="1">
                     <text id="hdr_title" text="Voice" textSize="25sp" textStyle="bold" textColor="#F1F5F9" />
-                    <text id="hdr_sub" text="ColorOS 免 Root 助理路由" textSize="11sp" textColor="#94A3B8" marginTop="1dp" />
+                    <text id="hdr_sub" text="ColorOS 免 Root · 四场景语音助理路由" textSize="11sp" textColor="#94A3B8" marginTop="1dp" />
                 </vertical>
                 <frame id="btn_bg" marginRight="6dp" clickable="true">
                     <text id="btn_bg_t" text="背景" textSize="12sp" textStyle="bold" textColor="#E2E8F0" padding="12dp 7dp" />
@@ -478,11 +478,11 @@ ui.layout(
                     <vertical id="card_voice" w="*" padding="10dp">
                         <horizontal w="*" marginBottom="8dp">
                             <vertical id="v_scene_unlocked" w="0dp" layout_weight="1" marginRight="4dp" padding="12dp 9dp" clickable="true">
-                                <text id="v_scene_unlocked_t" text="解锁后" textSize="12sp" textStyle="bold" textColor="#F8FAFC" />
+                                <text id="v_scene_unlocked_t" text="亮屏解锁后" textSize="12sp" textStyle="bold" textColor="#F8FAFC" />
                                 <text id="v_scene_unlocked_s" text="--" textSize="10sp" textColor="#94A3B8" marginTop="1dp" />
                             </vertical>
                             <vertical id="v_scene_locked" w="0dp" layout_weight="1" marginLeft="4dp" padding="12dp 9dp" clickable="true">
-                                <text id="v_scene_locked_t" text="锁屏时" textSize="12sp" textStyle="bold" textColor="#F8FAFC" />
+                                <text id="v_scene_locked_t" text="息屏 · 锁屏时" textSize="12sp" textStyle="bold" textColor="#F8FAFC" />
                                 <text id="v_scene_locked_s" text="--" textSize="10sp" textColor="#94A3B8" marginTop="1dp" />
                             </vertical>
                         </horizontal>
@@ -515,7 +515,7 @@ ui.layout(
                                     <text id="v_off_t" text="原厂小布" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
                                     <view id="v_off_dot" w="6dp" h="6dp" visibility="invisible" />
                                 </horizontal>
-                                <text id="v_off_s" text="保持默认不拦截" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
+                                <text id="v_off_s" text="不拦截，保留小布" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
                             </vertical>
                         </horizontal>
                     </vertical>
@@ -528,11 +528,11 @@ ui.layout(
                     <vertical id="card_power" w="*" padding="10dp">
                         <horizontal w="*" marginBottom="8dp">
                             <vertical id="p_scene_unlocked" w="0dp" layout_weight="1" marginRight="4dp" padding="12dp 9dp" clickable="true">
-                                <text id="p_scene_unlocked_t" text="解锁后" textSize="12sp" textStyle="bold" textColor="#F8FAFC" />
+                                <text id="p_scene_unlocked_t" text="亮屏解锁后" textSize="12sp" textStyle="bold" textColor="#F8FAFC" />
                                 <text id="p_scene_unlocked_s" text="--" textSize="10sp" textColor="#94A3B8" marginTop="1dp" />
                             </vertical>
                             <vertical id="p_scene_locked" w="0dp" layout_weight="1" marginLeft="4dp" padding="12dp 9dp" clickable="true">
-                                <text id="p_scene_locked_t" text="锁屏时" textSize="12sp" textStyle="bold" textColor="#F8FAFC" />
+                                <text id="p_scene_locked_t" text="息屏 · 锁屏时" textSize="12sp" textStyle="bold" textColor="#F8FAFC" />
                                 <text id="p_scene_locked_s" text="--" textSize="10sp" textColor="#94A3B8" marginTop="1dp" />
                             </vertical>
                         </horizontal>
@@ -565,7 +565,7 @@ ui.layout(
                                     <text id="p_off_t" text="原厂小布" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
                                     <view id="p_off_dot" w="6dp" h="6dp" visibility="invisible" />
                                 </horizontal>
-                                <text id="p_off_s" text="保持默认不拦截" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
+                                <text id="p_off_s" text="不拦截，保留小布" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
                             </vertical>
                         </horizontal>
                     </vertical>
@@ -585,7 +585,7 @@ ui.layout(
                         </horizontal>
                     </vertical>
 
-                    <text id="sec_xhigh" text="ChatGPT 全屏 · 思考强度（xhigh）" textSize="12sp" textStyle="bold" textColor="#94A3B8" margin="8dp 18dp 0dp 8dp" />
+                    <text id="sec_xhigh" text="亮屏「ChatGPT 全屏」思考强度" textSize="12sp" textStyle="bold" textColor="#94A3B8" margin="8dp 18dp 0dp 8dp" />
                     <vertical id="card_xhigh" w="*" padding="12dp 14dp">
                         <horizontal w="*">
                             <frame id="xhigh_app_xhigh" w="0dp" layout_weight="1" marginRight="4dp" clickable="true">
@@ -595,10 +595,10 @@ ui.layout(
                                 <text id="xhigh_voice_xhigh_t" w="*" text="秒开再切" textSize="12sp" textStyle="bold" gravity="center" padding="0dp 11dp" />
                             </frame>
                             <frame id="xhigh_off" w="0dp" layout_weight="1" marginLeft="4dp" clickable="true">
-                                <text id="xhigh_off_t" w="*" text="原样 /voice" textSize="12sp" textStyle="bold" gravity="center" padding="0dp 11dp" />
+                                <text id="xhigh_off_t" w="*" text="默认 /voice" textSize="12sp" textStyle="bold" gravity="center" padding="0dp 11dp" />
                             </frame>
                         </horizontal>
-                        <text id="xhigh_note" text="解锁全屏自动锁定 6 极高（不误选 Pro）；锁屏选「ChatGPT 锁屏极高」可免解锁后台直连，再触发一键挂断" textSize="11sp" textColor="#94A3B8" margin="6dp 8dp 6dp 0dp" />
+                        <text id="xhigh_note" text="亮屏自动进主页点语音（继承 6 极高，不误选 Pro）。锁屏极高由本地虚拟屏离线直连，再次触发即挂断。" textSize="11sp" textColor="#94A3B8" margin="6dp 8dp 6dp 0dp" />
                     </vertical>
 
                     {/* 运行日志 */}
@@ -610,7 +610,7 @@ ui.layout(
                         <text id="log_view" text="读取中..." textSize="11sp" typeface="monospace" textColor="#CBD5E1" lineSpacingExtra="4dp" />
                     </vertical>
 
-                    <text id="footer_tip" text="点右上角「背景」可选手机照片作折射壁纸" textSize="11sp" textColor="#94A3B8" gravity="center" marginTop="18dp" />
+                    <text id="footer_tip" text="右上角「背景」可选壁纸 · 纯手机本地离线运行" textSize="11sp" textColor="#94A3B8" gravity="center" marginTop="18dp" />
                 </vertical>
             </scroll>
         </vertical>
@@ -672,9 +672,21 @@ sceneTabIds.forEach(id => {
     attachSubtleTouch(v);
 });
 const xhighOptions = {
-    app_xhigh: { label: "首轮极高", subtitle: "首轮极高 · xhigh" },
-    voice_xhigh: { label: "秒开再切", subtitle: "秒开切极高 · xhigh" },
-    off: { label: "原样 /voice", subtitle: "官方 /voice 页" }
+    app_xhigh: {
+        label: "首轮极高",
+        subtitle: "首轮极高 · xhigh",
+        note: "亮屏自动进主页点语音（继承 6 极高，不误选 Pro）。锁屏极高由本地虚拟屏离线直连，再次触发即挂断。"
+    },
+    voice_xhigh: {
+        label: "秒开再切",
+        subtitle: "秒开切极高 · xhigh",
+        note: "亮屏秒开 /voice 后闪电切至 6 极高（闭环防误选 Pro）。锁屏极高由本地虚拟屏离线直连，再次触发即挂断。"
+    },
+    off: {
+        label: "默认 /voice",
+        subtitle: "官方默认 /voice",
+        note: "亮屏按官方默认打开 /voice 不自动切档。锁屏极高仍由本地虚拟屏离线直连，再次触发即挂断。"
+    }
 };
 Object.keys(xhighOptions).forEach(mode => {
     const id = "xhigh_" + mode;
@@ -1115,8 +1127,13 @@ function shortLabel(target) {
     if (target === "chatgpt_session") return "ChatGPT 浮层";
     if (target === "gemini_session" || target === "gemini") return "Gemini 浮层";
     if (target === "chatgpt_voice") return "ChatGPT 全屏";
-    if (target === "chatgpt_vscreen") return "ChatGPT 锁屏极高";
+    if (target === "chatgpt_vscreen") return "极高语音";
     return "原厂小布";
+}
+
+function fullLabel(target) {
+    if (target === "chatgpt_vscreen") return "ChatGPT 锁屏极高";
+    return shortLabel(target);
 }
 
 function paintTile(id, selected) {
@@ -1164,11 +1181,22 @@ function renderUi() {
     isSyncingUi = true;
     const dark = isDarkTheme;
     try {
-        const xhighSub = (xhighOptions[state.xhighMode] || xhighOptions.app_xhigh).subtitle;
+        const curXhigh = xhighOptions[state.xhighMode] || xhighOptions.app_xhigh;
+        const xhighSub = curXhigh.subtitle;
+        ui.xhigh_note.setText(curXhigh.note);
+
+        ui.btn_test_voice.setText(voiceScene === "locked" ? "测试锁屏" : "测试解锁");
+        ui.btn_test_power.setText(powerScene === "locked" ? "测试锁屏" : "测试解锁");
+
+        ui.v_chatgpt_session_s.setText(voiceScene === "locked" ? "免解锁浮层 · 即时" : "轻快浮层 · 默认即时");
+        ui.v_gemini_session_s.setText(voiceScene === "locked" ? "免解锁浮层 · 直答" : "轻快浮层 · 即问即答");
         ui.v_chatgpt_voice_t.setText(voiceScene === "locked" ? "ChatGPT 锁屏极高" : "ChatGPT 全屏");
-        ui.v_chatgpt_voice_s.setText(voiceScene === "locked" ? "虚拟屏免解锁 · 6 极高" : xhighSub);
+        ui.v_chatgpt_voice_s.setText(voiceScene === "locked" ? "免解锁纯语音 · 再按挂断" : xhighSub);
+
+        ui.p_chatgpt_session_s.setText(powerScene === "locked" ? "免解锁浮层 · 即时" : "轻快浮层 · 默认即时");
+        ui.p_gemini_session_s.setText(powerScene === "locked" ? "免解锁浮层 · 直答" : "轻快浮层 · 即问即答");
         ui.p_chatgpt_voice_t.setText(powerScene === "locked" ? "ChatGPT 锁屏极高" : "ChatGPT 全屏");
-        ui.p_chatgpt_voice_s.setText(powerScene === "locked" ? "虚拟屏免解锁 · 6 极高" : xhighSub);
+        ui.p_chatgpt_voice_s.setText(powerScene === "locked" ? "免解锁纯语音 · 再按挂断" : xhighSub);
         Object.keys(xhighOptions).forEach(mode => {
             const id = "xhigh_" + mode;
             const selected = mode === state.xhighMode;
@@ -1207,22 +1235,26 @@ function renderUi() {
             ui.status_meta.setText("原厂小布");
             ui.btn_toggle.setBackground(toggleGlassActive);
             ui.btn_toggle_t.setTextColor(LGColor.parseColor(dark ? "#FFFFFF" : "#0B1324"));
-            ui.btn_toggle_t.setText("启动语音唤醒转发");
+            ui.btn_toggle_t.setText("启动四场景助理转发");
         }
 
-        ui.sum_v_val.setText(shortLabel(state.voiceUnlocked));
+        ui.sum_v_val.setText(state.voiceUnlocked === state.voiceLocked
+            ? shortLabel(state.voiceUnlocked)
+            : ("解锁 · " + shortLabel(state.voiceUnlocked)));
         ui.sum_v_sub.setText(state.voiceUnlocked === state.voiceLocked
-            ? "全场景统一"
+            ? "锁屏与解锁统一"
             : ("锁屏 · " + shortLabel(state.voiceLocked)));
-        ui.sum_p_val.setText(shortLabel(state.powerUnlocked));
+        ui.sum_p_val.setText(state.powerUnlocked === state.powerLocked
+            ? shortLabel(state.powerUnlocked)
+            : ("解锁 · " + shortLabel(state.powerUnlocked)));
         ui.sum_p_sub.setText(state.powerUnlocked === state.powerLocked
-            ? "全场景统一"
+            ? "锁屏与解锁统一"
             : ("锁屏 · " + shortLabel(state.powerLocked)));
 
         const roleName = state.role.indexOf("chatgpt") >= 0
             ? "ChatGPT"
             : (state.role.indexOf("googlequicksearchbox") >= 0 ? "Google / Gemini" : (state.role || "未读取"));
-        ui.status_subline.setText("系统默认助理：" + roleName + "  ·  按锁屏状态独立分流");
+        ui.status_subline.setText("默认助理：" + roleName + "  ·  锁屏与解锁独立分流");
 
         paintSceneTab("v_scene_unlocked", voiceScene === "unlocked", state.voiceUnlocked);
         paintSceneTab("v_scene_locked", voiceScene === "locked", state.voiceLocked);
@@ -1361,7 +1393,7 @@ function setRouteTarget(entry, scene, target) {
     const entryName = entry === "voice" ? "语音" : "电源键";
     runActionAsync(
         "sh " + LG_SCRIPT + " set-route " + entry + " " + scene + " " + target,
-        entryName + "·" + sceneTitle(scene) + " → " + shortLabel(target),
+        entryName + "·" + sceneTitle(scene) + " → " + fullLabel(target),
         "CONFIG_SAVED: route=" + entry + "_" + scene + "=" + target
     );
 }
@@ -1377,7 +1409,7 @@ ui.btn_test_voice.click(() => {
         toast("语音·" + sceneTitle(voiceScene) + " 当前为原厂小布");
         return;
     }
-    toast("测试 语音·" + sceneTitle(voiceScene) + "：" + shortLabel(t));
+    toast("测试 语音·" + sceneTitle(voiceScene) + "：" + fullLabel(t));
     threads.start(() => { runShizuku("sh " + LG_SCRIPT + " test voice " + voiceScene); });
 });
 
@@ -1387,7 +1419,7 @@ ui.btn_test_power.click(() => {
         toast("电源键·" + sceneTitle(powerScene) + " 当前为原厂小布");
         return;
     }
-    toast("测试 电源键·" + sceneTitle(powerScene) + "：" + shortLabel(t));
+    toast("测试 电源键·" + sceneTitle(powerScene) + "：" + fullLabel(t));
     threads.start(() => { runShizuku("sh " + LG_SCRIPT + " test power " + powerScene); });
 });
 
