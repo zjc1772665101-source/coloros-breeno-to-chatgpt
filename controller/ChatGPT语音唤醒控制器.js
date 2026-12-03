@@ -412,9 +412,9 @@ ui.layout(
         <img id="bg_image" w="*" h="*" scaleType="centerCrop" visibility="gone" />
         <view id="bg_scrim" w="*" h="*" visibility="gone" />
 
-        <vertical w="*" h="*">
-            {/* 顶部极简导航 */}
-            <horizontal padding="22dp 18dp 16dp 8dp" gravity="center_vertical">
+        <vertical id="content_root" w="*" h="*">
+            {/* 顶部极简导航（顶部留白会自动叠加上系统状态栏高度） */}
+            <horizontal id="top_header" padding="22dp 14dp 16dp 8dp" gravity="center_vertical">
                 <vertical layout_weight="1">
                     <text id="hdr_title" text="Voice" textSize="25sp" textStyle="bold" textColor="#F1F5F9" />
                     <text id="hdr_sub" text="ColorOS 免 Root 助理路由" textSize="11sp" textColor="#94A3B8" marginTop="1dp" />
@@ -816,16 +816,55 @@ function stopOpticalClock() {
 ui.emitter.on("destroy", stopOpticalClock);
 events.on("exit", stopOpticalClock);
 
+// 获取系统状态栏高度并开启真全面屏沉浸状态栏（壁纸直通顶边，无黑额头）
+function setupEdgeToEdge() {
+    try {
+        const win = activity.getWindow();
+        if (LGBuild.VERSION.SDK_INT >= 30) {
+            win.setDecorFitsSystemWindows(false);
+        }
+        win.setStatusBarColor(LGColor.TRANSPARENT);
+        win.setNavigationBarColor(LGColor.TRANSPARENT);
+        if (LGBuild.VERSION.SDK_INT >= 29) {
+            win.setStatusBarContrastEnforced(false);
+            win.setNavigationBarContrastEnforced(false);
+        }
+    } catch (e) {}
+
+    // 动态读取系统状态栏高度，防止标题栏与状态栏重叠
+    let sbH = dp(34);
+    try {
+        const res = context.getResources();
+        const id = res.getIdentifier("status_bar_height", "dimen", "android");
+        if (id > 0) sbH = res.getDimensionPixelSize(id);
+    } catch (e) {}
+    try {
+        ui.top_header.setPadding(dp(22), sbH + dp(12), dp(16), dp(8));
+    } catch (e) {}
+}
+setupEdgeToEdge();
+
 function applyTextTheme() {
     const dark = isDarkTheme;
     const hasBg = getHasBg();
 
-    ui.statusBarColor(dark ? "#090B10" : "#DFE5EE");
+    // Android 11+ 正统 WindowInsetsController 控制状态栏图标黑白（深色=白图标，浅色=黑图标）
     try {
-        const decor = activity.getWindow().getDecorView();
-        let vis = decor.getSystemUiVisibility();
-        vis = dark ? (vis & ~LGView.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR) : (vis | LGView.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
-        decor.setSystemUiVisibility(vis);
+        const win = activity.getWindow();
+        win.setStatusBarColor(LGColor.TRANSPARENT);
+        if (LGBuild.VERSION.SDK_INT >= 30) {
+            const ctrl = win.getInsetsController();
+            if (ctrl) {
+                const mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                ctrl.setSystemBarsAppearance(dark ? 0 : mask, mask);
+            }
+        } else {
+            const decor = win.getDecorView();
+            let vis = decor.getSystemUiVisibility();
+            vis = dark ? (vis & ~LGView.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR) : (vis | LGView.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+            decor.setSystemUiVisibility(vis);
+        }
     } catch (e) {}
 
     const tPrimary = LGColor.parseColor(dark ? "#F8FAFC" : "#0F172A");
