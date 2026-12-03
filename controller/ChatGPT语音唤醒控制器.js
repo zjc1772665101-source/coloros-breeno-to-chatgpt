@@ -7,25 +7,43 @@
 // 特性：纯 Android 原生绘制（RenderEffect 硬件模糊 + 镜面高光玻璃层），零外部图片、秒开
 // ============================================================================
 
-const SCRIPT = "/data/local/tmp/breeno2chatgpt.sh";
+const LG_SCRIPT = "/data/local/tmp/breeno2chatgpt.sh";
 
-const Color = android.graphics.Color;
-const View = android.view.View;
-const MotionEvent = android.view.MotionEvent;
-const GradientDrawable = android.graphics.drawable.GradientDrawable;
-const LayerDrawable = android.graphics.drawable.LayerDrawable;
-const Build = android.os.Build;
-const DENSITY = context.getResources().getDisplayMetrics().density;
+const LGColor = android.graphics.Color;
+const LGView = android.view.View;
+const LGMotionEvent = android.view.MotionEvent;
+const LGGradient = android.graphics.drawable.GradientDrawable;
+const LGLayer = android.graphics.drawable.LayerDrawable;
+const LGDrawable = android.graphics.drawable.Drawable;
+const LGBuild = android.os.Build;
+const LGArray = java.lang.reflect.Array;
+const LG_DENSITY = context.getResources().getDisplayMetrics().density;
 
 function dp(v) {
-    return Math.round(v * DENSITY);
+    return Math.round(v * LG_DENSITY);
+}
+
+function toIntColors(hexList) {
+    const arr = LGArray.newInstance(java.lang.Integer.TYPE, hexList.length);
+    for (let i = 0; i < hexList.length; i++) {
+        LGArray.setInt(arr, i, LGColor.parseColor(hexList[i]));
+    }
+    return arr;
+}
+
+function toDrawableArray(list) {
+    const arr = LGArray.newInstance(LGDrawable, list.length);
+    for (let i = 0; i < list.length; i++) {
+        LGArray.set(arr, i, list[i]);
+    }
+    return arr;
 }
 
 // 沉浸式透明/浅色状态栏
 ui.statusBarColor("#E8F0FC");
 try {
     const decor = activity.getWindow().getDecorView();
-    decor.setSystemUiVisibility(decor.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+    decor.setSystemUiVisibility(decor.getSystemUiVisibility() | LGView.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
 } catch (e) {}
 
 // ---------- 液态玻璃原生绘制工具 ----------
@@ -35,27 +53,23 @@ function makeLiquidGlass(radiusDp, bodyColors, strokeColor, strokeDp, glossTopHe
     const r = dp(radiusDp);
 
     // 底层：斜向半透明玻璃本体 + 亮白折射描边
-    const body = new GradientDrawable(
-        GradientDrawable.Orientation.TL_BR,
-        bodyColors.map(c => Color.parseColor(c))
+    const body = new LGGradient(
+        LGGradient.Orientation.TL_BR,
+        toIntColors(bodyColors)
     );
     body.setCornerRadius(r);
     if (strokeColor && strokeDp > 0) {
-        body.setStroke(Math.max(1, dp(strokeDp)), Color.parseColor(strokeColor));
+        body.setStroke(Math.max(1, dp(strokeDp)), LGColor.parseColor(strokeColor));
     }
 
     // 顶层：液态顶部镜面高光（模拟曲面玻璃光线折射）
-    const gloss = new GradientDrawable(
-        GradientDrawable.Orientation.TOP_BOTTOM,
-        [
-            Color.parseColor(glossTopHex || "#66FFFFFF"),
-            Color.parseColor("#18FFFFFF"),
-            Color.parseColor("#00FFFFFF")
-        ]
+    const gloss = new LGGradient(
+        LGGradient.Orientation.TOP_BOTTOM,
+        toIntColors([glossTopHex || "#66FFFFFF", "#18FFFFFF", "#00FFFFFF"])
     );
     gloss.setCornerRadius(r);
 
-    const layer = new LayerDrawable([body, gloss]);
+    const layer = new LGLayer(toDrawableArray([body, gloss]));
     const inset = Math.max(1, dp(strokeDp || 1));
     layer.setLayerInset(1, inset, inset, inset, inset);
     return layer;
@@ -63,9 +77,9 @@ function makeLiquidGlass(radiusDp, bodyColors, strokeColor, strokeDp, glossTopHe
 
 // 极光弥散光球 Drawable
 function makeAuroraBlob(centerHex, edgeHex) {
-    const d = new GradientDrawable();
-    d.setGradientType(GradientDrawable.RADIAL_GRADIENT);
-    d.setColors([Color.parseColor(centerHex), Color.parseColor(edgeHex)]);
+    const d = new LGGradient();
+    d.setGradientType(LGGradient.RADIAL_GRADIENT);
+    d.setColors(toIntColors([centerHex, edgeHex]));
     d.setGradientRadius(dp(190));
     return d;
 }
@@ -75,9 +89,9 @@ function attachSpringTouch(view) {
     view.setOnTouchListener(new android.view.View.OnTouchListener({
         onTouch: function (v, event) {
             const act = event.getAction();
-            if (act === MotionEvent.ACTION_DOWN) {
+            if (act === LGMotionEvent.ACTION_DOWN) {
                 v.animate().scaleX(0.972).scaleY(0.972).setDuration(85).start();
-            } else if (act === MotionEvent.ACTION_UP || act === MotionEvent.ACTION_CANCEL) {
+            } else if (act === LGMotionEvent.ACTION_UP || act === LGMotionEvent.ACTION_CANCEL) {
                 v.animate().scaleX(1.0).scaleY(1.0).setDuration(140).start();
             }
             return false; // 不吞掉 click 事件
@@ -228,9 +242,9 @@ ui.layout(
 // ---------- 应用液态玻璃样式与硬件极光模糊 ----------
 (function applyLiquidGlassTheme() {
     // 1. 背景渐变与极光弥散球
-    const rootBg = new GradientDrawable(
-        GradientDrawable.Orientation.TL_BR,
-        [Color.parseColor("#E5EFFD"), Color.parseColor("#F1F5FC"), Color.parseColor("#ECE8FC")]
+    const rootBg = new LGGradient(
+        LGGradient.Orientation.TL_BR,
+        toIntColors(["#E5EFFD", "#F1F5FC", "#ECE8FC"])
     );
     ui.root_frame.setBackground(rootBg);
 
@@ -241,7 +255,7 @@ ui.layout(
 
     // Android 12+ (API 31+) 硬件级 RenderEffect 高斯弥散，彻底柔化极光幕墙
     try {
-        if (Build.VERSION.SDK_INT >= 31) {
+        if (LGBuild.VERSION.SDK_INT >= 31) {
             const blur = android.graphics.RenderEffect.createBlurEffect(
                 95.0, 95.0, android.graphics.Shader.TileMode.CLAMP
             );
@@ -341,15 +355,15 @@ function roleDisplayName(roleStr) {
 function paintModeOption(box, titleView, badgeBox, checkView, selected) {
     if (selected) {
         box.setBackground(makeLiquidGlass(22, ["#D6DBEAFE", "#A6EFF6FF"], "#CC60A5FA", 1.3, "#70FFFFFF"));
-        titleView.setTextColor(Color.parseColor("#1D4ED8"));
+        titleView.setTextColor(LGColor.parseColor("#1D4ED8"));
         badgeBox.setBackground(makeLiquidGlass(99, ["#3B82F6", "#2563EB"], "#99FFFFFF", 1.0, "#55FFFFFF"));
         checkView.setText("✓");
-        badgeBox.setVisibility(View.VISIBLE);
+        badgeBox.setVisibility(LGView.VISIBLE);
     } else {
         box.setBackground(makeLiquidGlass(22, ["#78FFFFFF", "#4AFFFFFF"], "#B3FFFFFF", 1.0, "#48FFFFFF"));
-        titleView.setTextColor(Color.parseColor("#0B1324"));
+        titleView.setTextColor(LGColor.parseColor("#0B1324"));
         checkView.setText("");
-        badgeBox.setVisibility(View.INVISIBLE);
+        badgeBox.setVisibility(LGView.INVISIBLE);
     }
 }
 
@@ -358,7 +372,7 @@ function renderUi() {
     try {
         if (!state.shizukuOk) {
             ui.status_pill.setBackground(makeLiquidGlass(99, ["#E6FEE2E2", "#CCFECACA"], "#B3FCA5A5", 1.0, "#55FFFFFF"));
-            ui.status_pill_text.setTextColor(Color.parseColor("#DC2626"));
+            ui.status_pill_text.setTextColor(LGColor.parseColor("#DC2626"));
             ui.status_pill_text.setText("● Shizuku 未连接");
             ui.status_meta.setText("");
             ui.status_headline.setText("无法连接 Shizuku 服务");
@@ -371,7 +385,7 @@ function renderUi() {
 
         if (state.running) {
             ui.status_pill.setBackground(makeLiquidGlass(99, ["#E6D1FAE5", "#CCA7F3D0"], "#CC6EE7B7", 1.0, "#66FFFFFF"));
-            ui.status_pill_text.setTextColor(Color.parseColor("#047857"));
+            ui.status_pill_text.setTextColor(LGColor.parseColor("#047857"));
             ui.status_pill_text.setText("● 运行中");
             ui.status_meta.setText("PID " + state.pid + (state.wakeupUid ? (" · UID " + state.wakeupUid) : ""));
             ui.status_headline.setText("当前接管：" + modeDisplayName(state.mode));
@@ -379,7 +393,7 @@ function renderUi() {
             ui.btn_toggle_text.setText("停止转发（恢复原厂小布）");
         } else {
             ui.status_pill.setBackground(makeLiquidGlass(99, ["#CCF1F5F9", "#99E2E8F0"], "#CCFFFFFF", 1.0, "#66FFFFFF"));
-            ui.status_pill_text.setTextColor(Color.parseColor("#475569"));
+            ui.status_pill_text.setTextColor(LGColor.parseColor("#475569"));
             ui.status_pill_text.setText("● 已停止");
             ui.status_meta.setText("原厂小布生效中");
             ui.status_headline.setText("语音唤醒转发未启动");
@@ -410,11 +424,11 @@ function fetchStatusAsync(hintToast) {
     isBusy = true;
     threads.start(function () {
         try {
-            const cmd = "sh " + SCRIPT + " status; echo '===ROLE==='; cmd role get-role-holders android.app.role.ASSISTANT 2>/dev/null";
+            const cmd = "sh " + LG_SCRIPT + " status; echo '===ROLE==='; cmd role get-role-holders android.app.role.ASSISTANT 2>/dev/null";
             const r = runShizuku(cmd);
             if (!r.ok || r.out.indexOf("STATUS=") < 0) {
                 state.shizukuOk = false;
-                state.errorMsg = r.out || "未找到脚本 " + SCRIPT;
+                state.errorMsg = r.out || "未找到脚本 " + LG_SCRIPT;
             } else {
                 state.shizukuOk = true;
                 state.errorMsg = "";
@@ -476,29 +490,29 @@ ui.btn_toggle.click(() => {
         return;
     }
     if (state.running) {
-        runActionAsync("sh " + SCRIPT + " stop", "已停止，恢复原厂小布");
+        runActionAsync("sh " + LG_SCRIPT + " stop", "已停止，恢复原厂小布");
     } else {
-        runActionAsync("sh " + SCRIPT + " start", "已启动语音唤醒转发");
+        runActionAsync("sh " + LG_SCRIPT + " start", "已启动语音唤醒转发");
     }
 });
 
-ui.btn_restart.click(() => runActionAsync("sh " + SCRIPT + " restart", "守护进程已重启"));
+ui.btn_restart.click(() => runActionAsync("sh " + LG_SCRIPT + " restart", "守护进程已重启"));
 
 ui.btn_test.click(() => {
     toast("正在模拟唤醒当前 AI...");
     threads.start(() => {
-        runShizuku("sh " + SCRIPT + " test");
+        runShizuku("sh " + LG_SCRIPT + " test");
     });
 });
 
-ui.opt_chatgpt_session.click(() => runActionAsync("sh " + SCRIPT + " set-mode chatgpt_session", "已切至 ChatGPT 锁屏浮层"));
-ui.opt_gemini_session.click(() => runActionAsync("sh " + SCRIPT + " set-mode gemini_session", "已切至 Gemini 锁屏浮层"));
-ui.opt_chatgpt_voice.click(() => runActionAsync("sh " + SCRIPT + " set-mode chatgpt_voice", "已切至 ChatGPT 全屏通话"));
+ui.opt_chatgpt_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-mode chatgpt_session", "已切至 ChatGPT 锁屏浮层"));
+ui.opt_gemini_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-mode gemini_session", "已切至 Gemini 锁屏浮层"));
+ui.opt_chatgpt_voice.click(() => runActionAsync("sh " + LG_SCRIPT + " set-mode chatgpt_voice", "已切至 ChatGPT 全屏通话"));
 
 ui.sw_power.on("check", function (checked) {
     if (isSyncingUi) return;
     const val = checked ? "1" : "0";
-    runActionAsync("sh " + SCRIPT + " set-power " + val, checked ? "电源键长按唤醒已开启" : "电源键长按唤醒已关闭");
+    runActionAsync("sh " + LG_SCRIPT + " set-power " + val, checked ? "电源键长按唤醒已开启" : "电源键长按唤醒已关闭");
 });
 
 ui.sb_delay.setOnSeekBarChangeListener({
@@ -511,7 +525,7 @@ ui.sb_delay.setOnSeekBarChangeListener({
     onStopTrackingTouch: function (seekbar) {
         if (isSyncingUi) return;
         const d = progressToDelay(seekbar.getProgress());
-        runActionAsync("sh " + SCRIPT + " set-mode " + state.mode + " " + d, "交接延迟已保存：" + d + "s");
+        runActionAsync("sh " + LG_SCRIPT + " set-mode " + state.mode + " " + d, "交接延迟已保存：" + d + "s");
     }
 });
 
