@@ -27,6 +27,11 @@ try {
 } finally {
     Remove-Item $tmpSh -ErrorAction SilentlyContinue
 }
+$vdispDex = Join-Path $RootDir "vdisplay\vdisplay.dex"
+if (Test-Path $vdispDex) {
+    & $Adb push $vdispDex /data/local/tmp/vdisplay.dex
+    & $Adb shell "chmod 644 /data/local/tmp/vdisplay.dex"
+}
 
 Write-Host "==> 3. 推送 AutoJs6 手机端控制器（/sdcard/脚本 与 /sdcard/Download）..." -ForegroundColor Cyan
 $ctrlJs = Join-Path $RootDir "controller\ChatGPT语音唤醒控制器.js"

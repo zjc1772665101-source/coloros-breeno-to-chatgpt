@@ -13,8 +13,8 @@
 - **零额外麦克风耗电**：不申请 `RECORD_AUDIO`，平时由手机原厂低功耗 DSP 听唤醒词；后台仅以阻塞方式过滤 5 个精准 `logcat` tag，空闲 CPU 占用几乎为 `0%`。
 - **100% 源码透明、零联网**：守护脚本（[breeno2chatgpt.sh](breeno2chatgpt.sh)）和手机端控制面板（[controller/ChatGPT语音唤醒控制器.js](controller/ChatGPT语音唤醒控制器.js)）均在本地运行，脚本本身不发送网络请求。
 - **4 场景独立路由（语音唤醒 / 电源键 × 解锁后 / 锁屏时）**：
-  - 四个场景均可独立绑定 `ChatGPT 浮层` / `Gemini 浮层` / `ChatGPT 全屏（自动 6 极高）` / `原厂小布`；
-  - 默认最顺手组合：**锁屏/息屏触发 → ChatGPT 原生锁屏浮层（免解锁秒开麦）**，**亮屏解锁触发 → ChatGPT 全屏 `6 极高（xhigh）`**，跨 AI 时自动热切系统默认数字助理；
+  - 四个场景均可独立绑定 `ChatGPT 浮层` / `Gemini 浮层` / `ChatGPT 全屏（自动 6 极高）` / **`ChatGPT 锁屏极高（免解锁虚拟屏直连 6 极高）`** / `原厂小布`；
+  - 锁屏选择 `ChatGPT 锁屏极高` 时，由 100% 开源的本地 `vdisplay.dex`（`uid 2000`）按需创建 `FLAG_ALWAYS_UNLOCKED` 虚拟屏，在主屏保持息屏的状态下直接建立 `6 极高` 语音通话并公放回复，**通话中再次触发自动一键挂断并销毁虚拟屏（待机零耗电）**；
   - 不影响「电源键 + 音量上」正常关机/重启，手动点击桌面「小布助手」图标完全不拦截。
 - **手机端一键脱离电脑管理**：首次部署后拔线即可常驻运行；搭配 `Shizuku` + `AutoJs6` 桌面快捷方式，随时一键启停、查看实时状态/日志、切换 ChatGPT/Gemini、调整交接延迟，手机重启后 5 秒即可脱离电脑恢复。
 
@@ -70,6 +70,10 @@ flowchart LR
 ```text
 coloros-breeno-to-chatgpt/
 ├── breeno2chatgpt.sh                       # 手机端核心守护脚本（运行于 /data/local/tmp/）
+├── vdisplay/
+│   ├── VDisplayHelper.java                 # 100% 开源免解锁虚拟屏助手源码（uid 2000）
+│   ├── build.sh                            # 本地重新编译脚本（javac + D8）
+│   └── vdisplay.dex                        # 预编译精简产物（~15KB，运行于 /data/local/tmp/）
 ├── controller/
 │   └── ChatGPT语音唤醒控制器.js             # AutoJs6 + Shizuku 手机端图形控制面板
 ├── scripts/
@@ -201,7 +205,8 @@ sh /data/local/tmp/breeno2chatgpt.sh status                      # 查看状态�
 sh /data/local/tmp/breeno2chatgpt.sh test voice unlocked         # 测试语音唤醒·解锁后目标（可省略 unlocked/locked 自动按当前锁屏态测试）
 sh /data/local/tmp/breeno2chatgpt.sh test power locked           # 测试长按电源键·锁屏时目标
 sh /data/local/tmp/breeno2chatgpt.sh set-route voice unlocked chatgpt_voice    # 设置语音·解锁后目标
-sh /data/local/tmp/breeno2chatgpt.sh set-route voice locked chatgpt_session    # 设置语音·锁屏时目标
+sh /data/local/tmp/breeno2chatgpt.sh set-route voice locked chatgpt_vscreen    # 设置语音·锁屏时为免解锁虚拟屏 6 极高（再触发一键挂断）
+sh /data/local/tmp/breeno2chatgpt.sh set-route voice locked chatgpt_session    # 设置语音·锁屏时目标（原生锁屏浮层）
 sh /data/local/tmp/breeno2chatgpt.sh set-route power unlocked chatgpt_voice    # 设置电源键·解锁后目标
 sh /data/local/tmp/breeno2chatgpt.sh set-route power locked gemini_session     # 设置电源键·锁屏时目标
 sh /data/local/tmp/breeno2chatgpt.sh set-voice chatgpt_session   # 兼容旧命令：同时设置语音的解锁与锁屏目标

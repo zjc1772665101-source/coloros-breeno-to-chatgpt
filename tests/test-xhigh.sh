@@ -188,17 +188,17 @@ assert_equal "$RESOLVED_TARGET:$ROUTE_SCREEN_STATE" 'chatgpt_session:locked'
 resolve_route_target power
 assert_equal "$RESOLVED_TARGET:$ROUTE_SCREEN_STATE" 'gemini_session:any'
 
-# 独立调节后持久化再读回
+# 独立调节后持久化再读回（含锁屏虚拟屏 chatgpt_vscreen）
 POWER_UNLOCKED_TARGET="chatgpt_voice"
-POWER_LOCKED_TARGET="off"
+POWER_LOCKED_TARGET="chatgpt_vscreen"
 save_conf
 load_conf
-assert_equal "$POWER_UNLOCKED_TARGET:$POWER_LOCKED_TARGET" 'chatgpt_voice:off'
+assert_equal "$POWER_UNLOCKED_TARGET:$POWER_LOCKED_TARGET" 'chatgpt_voice:chatgpt_vscreen'
 wakefulness=Awake; showing=false
 resolve_route_target power
 assert_equal "$RESOLVED_TARGET:$ROUTE_SCREEN_STATE" 'chatgpt_voice:unlocked'
 showing=true
 resolve_route_target power
-assert_equal "$RESOLVED_TARGET:$ROUTE_SCREEN_STATE" 'off:locked'
+assert_equal "$RESOLVED_TARGET:$ROUTE_SCREEN_STATE" 'chatgpt_vscreen:locked'
 
-printf 'PASS: single-line XML, coordinates, cache invalidation, flash xhigh/Pro feedback, 4-scene routing, lock-screen checks\n'
+printf 'PASS: single-line XML, coordinates, cache invalidation, flash xhigh/Pro feedback, 4-scene+vscreen routing, lock-screen checks\n'

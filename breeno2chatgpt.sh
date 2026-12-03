@@ -6,10 +6,11 @@
 # ==============================================================================
 
 # ---------- 可按需修改的默认配置项 ----------
-# 每个触发入口均可独立设置为以下 4 种目标之一：
+# 每个触发入口均可独立设置为以下目标之一：
 #   chatgpt_session -> ChatGPT 原生锁屏浮层（息屏免解锁直接开麦，失败自动回退 /voice）
 #   gemini_session  -> Gemini 原生锁屏浮层（息屏免解锁直接开麦，自动热切默认助理）
-#   chatgpt_voice   -> ChatGPT 全屏语音通话（根据 VOICE_XHIGH_MODE 启动）
+#   chatgpt_voice   -> ChatGPT 全屏语音通话（亮屏解锁，根据 VOICE_XHIGH_MODE 自动切 6 极高）
+#   chatgpt_vscreen -> ChatGPT 锁屏极高（免解锁后台虚拟屏直连 6 极高纯语音，再触发一键挂断）
 #   off             -> 不拦截，保留原厂小布助手
 
 # 1. 语音唤醒（喊“你好小布 / 小布小布”）的默认目标（解锁亮屏 / 锁屏息屏独立可调）
@@ -45,10 +46,15 @@ CONF_FILE="/data/local/tmp/breeno2chatgpt.conf"
 XHIGH_PID_FILE="/data/local/tmp/breeno2chatgpt.xhigh.pid"
 XHIGH_UI_FILE="/data/local/tmp/breeno2chatgpt.ui.xml"
 XHIGH_CACHE_FILE="/data/local/tmp/breeno2chatgpt.coords.conf"
+VDISPLAY_DEX="/data/local/tmp/vdisplay.dex"
+VDISPLAY_PID_FILE="/data/local/tmp/breeno2chatgpt.vdisp.pid"
+VDISPLAY_ID_FILE="/data/local/tmp/breeno2chatgpt.vdisp.id"
+VDISPLAY_STOP_FILE="/data/local/tmp/breeno2chatgpt.vdisp.stop"
+VDISPLAY_LOG_FILE="/data/local/tmp/breeno2chatgpt.vdisp.log"
 
 normalize_target() {
     case "$1" in
-        chatgpt_session|gemini_session|chatgpt_voice|off) printf '%s\n' "$1" ;;
+        chatgpt_session|gemini_session|chatgpt_voice|chatgpt_vscreen|off) printf '%s\n' "$1" ;;
         gemini) printf 'gemini_session\n' ;;
         *) printf '%s\n' "${2:-off}" ;;
     esac
@@ -729,10 +735,85 @@ run_xhigh_worker() {
     fi
 }
 
+get_screen_density() {
+    wm density 2>/dev/null | awk '
+        /(Override|Physical) density:[[:space:]]*[0-9]+/ {
+            sub(/^.*density:[[:space:]]*/, "")
+            sub(/[^0-9].*$/, "")
+            d = $0
+        }
+        END { if (d > 0) print d; else print 560 }
+    '
+}
+
+vdisplay_is_running() {
+    [ -f "$VDISPLAY_PID_FILE" ] || return 1
+    vpid="$(cat "$VDISPLAY_PID_FILE" 2>/dev/null)"
+    case "$vpid" in ''|0*|*[!0-9]*) return 1 ;; esac
+    kill -0 "$vpid" 2>/dev/null || return 1
+    case "$(tr '\000' ' ' 2>/dev/null < "/proc/$vpid/cmdline")" in
+        *VDisplayHelper*) return 0 ;;
+    esac
+    return 1
+}
+
+stop_vdisplay() {
+    if vdisplay_is_running; then
+        vpid="$(cat "$VDISPLAY_PID_FILE" 2>/dev/null)"
+        : > "$VDISPLAY_STOP_FILE" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 15 ]; do
+            kill -0 "$vpid" 2>/dev/null || break
+            sleep 0.15
+            i=$((i + 1))
+        done
+        if kill -0 "$vpid" 2>/dev/null; then
+            kill "$vpid" 2>/dev/null || true
+            sleep 0.2
+            kill -KILL "$vpid" 2>/dev/null || true
+        fi
+    fi
+    rm -f "$VDISPLAY_PID_FILE" "$VDISPLAY_ID_FILE" "$VDISPLAY_STOP_FILE"
+}
+
+launch_chatgpt_vscreen() {
+    if vdisplay_is_running; then
+        log_msg "锁屏极高语音通话中，再次触发 -> 自动挂断并释放虚拟屏"
+        stop_vdisplay
+        return 0
+    fi
+    if [ ! -f "$VDISPLAY_DEX" ]; then
+        log_msg "未找到 $VDISPLAY_DEX，自动回退到 ChatGPT 原生锁屏浮层"
+        ensure_assistant_role "com.openai.chatgpt"
+        invoke_voice_session >/dev/null 2>&1 || true
+        return 0
+    fi
+    dims="$(get_screen_dims 2>/dev/null || printf '1240 2772')"
+    set -- $dims
+    vw="${1:-1240}"
+    vh="${2:-2772}"
+    vdpi="$(get_screen_density 2>/dev/null || printf '560')"
+    # 虚拟屏无挖孔状态栏，右上角「开始语音对话」在 1240x2772 上精准位于 (1114, 120)
+    vtap_x=$(( (vw * 898 + 500) / 1000 ))
+    vtap_y=$(( (vh * 433 + 5000) / 10000 ))
+    rm -f "$VDISPLAY_STOP_FILE" "$VDISPLAY_ID_FILE"
+    log_msg "拉起免解锁虚拟屏 ChatGPT 6 极高 (${vw}x${vh}@${vdpi}, tap=${vtap_x},${vtap_y})"
+    CLASSPATH="$VDISPLAY_DEX" nohup app_process64 /system/bin VDisplayHelper run \
+        "$vw" "$vh" "$vdpi" "$vtap_x" "$vtap_y" "$VDISPLAY_ID_FILE" "$VDISPLAY_STOP_FILE" \
+        </dev/null > "$VDISPLAY_LOG_FILE" 2>&1 &
+    printf '%s\n' "$!" > "$VDISPLAY_PID_FILE"
+}
+
 launch_target() {
     target="$1"
     stop_xhigh_worker
+    if [ "$target" != "chatgpt_vscreen" ] && vdisplay_is_running; then
+        stop_vdisplay
+    fi
     case "$target" in
+        chatgpt_vscreen)
+            launch_chatgpt_vscreen
+            ;;
         chatgpt_session)
             ensure_assistant_role "com.openai.chatgpt"
             if ! invoke_voice_session; then
@@ -865,11 +946,13 @@ stop_daemon() {
         pkill -P "$pid" 2>/dev/null || true
         kill "$pid" 2>/dev/null || true
         stop_xhigh_worker
+        stop_vdisplay
         sleep 0.2
         rm -f "$PID_FILE"
         echo "STOPPED (pid=$pid)"
     else
         stop_xhigh_worker
+        stop_vdisplay
         rm -f "$PID_FILE"
         echo "NOT_RUNNING"
     fi
@@ -935,11 +1018,11 @@ case "${1:-status}" in
         scene="${3:-}"
         raw_target="${4:-}"
         case "$raw_target" in
-            chatgpt_session|gemini_session|gemini|chatgpt_voice|off)
+            chatgpt_session|gemini_session|gemini|chatgpt_voice|chatgpt_vscreen|off)
                 norm_target="$(normalize_target "$raw_target" off)"
                 ;;
             *)
-                echo "用法: sh $SCRIPT_PATH set-route <voice|power> <unlocked|locked> <chatgpt_session|gemini_session|chatgpt_voice|off>" >&2
+                echo "用法: sh $SCRIPT_PATH set-route <voice|power> <unlocked|locked> <chatgpt_session|gemini_session|chatgpt_voice|chatgpt_vscreen|off>" >&2
                 exit 2
                 ;;
         esac

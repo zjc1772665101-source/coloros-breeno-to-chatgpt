@@ -25,6 +25,10 @@ TMP_SH="$(mktemp)"
 trap 'rm -f "$TMP_SH"' EXIT
 tr -d '\r' < "$ROOT_DIR/breeno2chatgpt.sh" > "$TMP_SH"
 "$ADB_BIN" push "$TMP_SH" /data/local/tmp/breeno2chatgpt.sh
+if [ -f "$ROOT_DIR/vdisplay/vdisplay.dex" ]; then
+    "$ADB_BIN" push "$ROOT_DIR/vdisplay/vdisplay.dex" /data/local/tmp/vdisplay.dex
+    "$ADB_BIN" shell "chmod 644 /data/local/tmp/vdisplay.dex"
+fi
 
 echo "==> 3. 推送 AutoJs6 手机端控制器（/sdcard/脚本 与 /sdcard/Download）..."
 "$ADB_BIN" shell 'mkdir -p /sdcard/脚本 /sdcard/Download'

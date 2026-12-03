@@ -598,7 +598,7 @@ ui.layout(
                                 <text id="xhigh_off_t" w="*" text="原样 /voice" textSize="12sp" textStyle="bold" gravity="center" padding="0dp 11dp" />
                             </frame>
                         </horizontal>
-                        <text id="xhigh_note" text="仅作用于「ChatGPT 全屏」（系统浮层无强度滑块），自动锁定 6 极高且绝不误选 Pro" textSize="11sp" textColor="#94A3B8" margin="6dp 8dp 6dp 0dp" />
+                        <text id="xhigh_note" text="解锁全屏自动锁定 6 极高（不误选 Pro）；锁屏选「ChatGPT 锁屏极高」可免解锁后台直连，再触发一键挂断" textSize="11sp" textColor="#94A3B8" margin="6dp 8dp 6dp 0dp" />
                     </vertical>
 
                     {/* 运行日志 */}
@@ -1115,6 +1115,7 @@ function shortLabel(target) {
     if (target === "chatgpt_session") return "ChatGPT 浮层";
     if (target === "gemini_session" || target === "gemini") return "Gemini 浮层";
     if (target === "chatgpt_voice") return "ChatGPT 全屏";
+    if (target === "chatgpt_vscreen") return "ChatGPT 锁屏极高";
     return "原厂小布";
 }
 
@@ -1164,8 +1165,10 @@ function renderUi() {
     const dark = isDarkTheme;
     try {
         const xhighSub = (xhighOptions[state.xhighMode] || xhighOptions.app_xhigh).subtitle;
-        ui.v_chatgpt_voice_s.setText(voiceScene === "locked" ? "锁屏需先解锁" : xhighSub);
-        ui.p_chatgpt_voice_s.setText(powerScene === "locked" ? "锁屏需先解锁" : xhighSub);
+        ui.v_chatgpt_voice_t.setText(voiceScene === "locked" ? "ChatGPT 锁屏极高" : "ChatGPT 全屏");
+        ui.v_chatgpt_voice_s.setText(voiceScene === "locked" ? "虚拟屏免解锁 · 6 极高" : xhighSub);
+        ui.p_chatgpt_voice_t.setText(powerScene === "locked" ? "ChatGPT 锁屏极高" : "ChatGPT 全屏");
+        ui.p_chatgpt_voice_s.setText(powerScene === "locked" ? "虚拟屏免解锁 · 6 极高" : xhighSub);
         Object.keys(xhighOptions).forEach(mode => {
             const id = "xhigh_" + mode;
             const selected = mode === state.xhighMode;
@@ -1229,13 +1232,17 @@ function renderUi() {
         const activeVoiceTarget = getEntrySceneTarget("voice", voiceScene);
         paintTile("v_chatgpt_session", activeVoiceTarget === "chatgpt_session");
         paintTile("v_gemini_session", activeVoiceTarget === "gemini_session");
-        paintTile("v_chatgpt_voice", activeVoiceTarget === "chatgpt_voice");
+        paintTile("v_chatgpt_voice", voiceScene === "locked"
+            ? activeVoiceTarget === "chatgpt_vscreen"
+            : activeVoiceTarget === "chatgpt_voice");
         paintTile("v_off", activeVoiceTarget === "off");
 
         const activePowerTarget = getEntrySceneTarget("power", powerScene);
         paintTile("p_chatgpt_session", activePowerTarget === "chatgpt_session");
         paintTile("p_gemini_session", activePowerTarget === "gemini_session");
-        paintTile("p_chatgpt_voice", activePowerTarget === "chatgpt_voice");
+        paintTile("p_chatgpt_voice", powerScene === "locked"
+            ? activePowerTarget === "chatgpt_vscreen"
+            : activePowerTarget === "chatgpt_voice");
         paintTile("p_off", activePowerTarget === "off");
 
         ui.delay_val_text.setText(state.delay + "s");
@@ -1386,12 +1393,12 @@ ui.btn_test_power.click(() => {
 
 ui.v_chatgpt_session.click(() => setRouteTarget("voice", voiceScene, "chatgpt_session"));
 ui.v_gemini_session.click(() => setRouteTarget("voice", voiceScene, "gemini_session"));
-ui.v_chatgpt_voice.click(() => setRouteTarget("voice", voiceScene, "chatgpt_voice"));
+ui.v_chatgpt_voice.click(() => setRouteTarget("voice", voiceScene, voiceScene === "locked" ? "chatgpt_vscreen" : "chatgpt_voice"));
 ui.v_off.click(() => setRouteTarget("voice", voiceScene, "off"));
 
 ui.p_chatgpt_session.click(() => setRouteTarget("power", powerScene, "chatgpt_session"));
 ui.p_gemini_session.click(() => setRouteTarget("power", powerScene, "gemini_session"));
-ui.p_chatgpt_voice.click(() => setRouteTarget("power", powerScene, "chatgpt_voice"));
+ui.p_chatgpt_voice.click(() => setRouteTarget("power", powerScene, powerScene === "locked" ? "chatgpt_vscreen" : "chatgpt_voice"));
 ui.p_off.click(() => setRouteTarget("power", powerScene, "off"));
 
 Object.keys(xhighOptions).forEach(mode => {
