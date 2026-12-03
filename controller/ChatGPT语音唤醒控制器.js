@@ -448,11 +448,13 @@ ui.layout(
                         <horizontal w="*" marginTop="14dp">
                             <vertical id="summary_voice" layout_weight="1" marginRight="5dp" padding="14dp 11dp">
                                 <text id="sum_v_lbl" text="语音唤醒" textSize="10sp" textColor="#94A3B8" />
-                                <text id="sum_v_val" text="--" textSize="15sp" textStyle="bold" textColor="#F8FAFC" marginTop="2dp" />
+                                <text id="sum_v_val" text="--" textSize="14sp" textStyle="bold" textColor="#F8FAFC" marginTop="2dp" />
+                                <text id="sum_v_sub" text="锁屏 · --" textSize="10sp" textColor="#94A3B8" marginTop="2dp" />
                             </vertical>
                             <vertical id="summary_power" layout_weight="1" marginLeft="5dp" padding="14dp 11dp">
                                 <text id="sum_p_lbl" text="长按电源键" textSize="10sp" textColor="#94A3B8" />
-                                <text id="sum_p_val" text="--" textSize="15sp" textStyle="bold" textColor="#F8FAFC" marginTop="2dp" />
+                                <text id="sum_p_val" text="--" textSize="14sp" textStyle="bold" textColor="#F8FAFC" marginTop="2dp" />
+                                <text id="sum_p_sub" text="锁屏 · --" textSize="10sp" textColor="#94A3B8" marginTop="2dp" />
                             </vertical>
                         </horizontal>
 
@@ -474,6 +476,16 @@ ui.layout(
                         <text id="btn_test_voice" text="测试" textSize="12sp" textStyle="bold" textColor="#F1F5F9" padding="8dp 2dp" clickable="true" />
                     </horizontal>
                     <vertical id="card_voice" w="*" padding="10dp">
+                        <horizontal w="*" marginBottom="8dp">
+                            <vertical id="v_scene_unlocked" w="0dp" layout_weight="1" marginRight="4dp" padding="12dp 9dp" clickable="true">
+                                <text id="v_scene_unlocked_t" text="解锁后" textSize="12sp" textStyle="bold" textColor="#F8FAFC" />
+                                <text id="v_scene_unlocked_s" text="--" textSize="10sp" textColor="#94A3B8" marginTop="1dp" />
+                            </vertical>
+                            <vertical id="v_scene_locked" w="0dp" layout_weight="1" marginLeft="4dp" padding="12dp 9dp" clickable="true">
+                                <text id="v_scene_locked_t" text="锁屏时" textSize="12sp" textStyle="bold" textColor="#F8FAFC" />
+                                <text id="v_scene_locked_s" text="--" textSize="10sp" textColor="#94A3B8" marginTop="1dp" />
+                            </vertical>
+                        </horizontal>
                         <horizontal w="*">
                             <vertical id="v_chatgpt_session" layout_weight="1" marginRight="5dp" padding="16dp 14dp" clickable="true">
                                 <horizontal gravity="center_vertical">
@@ -514,6 +526,16 @@ ui.layout(
                         <text id="btn_test_power" text="测试" textSize="12sp" textStyle="bold" textColor="#F1F5F9" padding="8dp 2dp" clickable="true" />
                     </horizontal>
                     <vertical id="card_power" w="*" padding="10dp">
+                        <horizontal w="*" marginBottom="8dp">
+                            <vertical id="p_scene_unlocked" w="0dp" layout_weight="1" marginRight="4dp" padding="12dp 9dp" clickable="true">
+                                <text id="p_scene_unlocked_t" text="解锁后" textSize="12sp" textStyle="bold" textColor="#F8FAFC" />
+                                <text id="p_scene_unlocked_s" text="--" textSize="10sp" textColor="#94A3B8" marginTop="1dp" />
+                            </vertical>
+                            <vertical id="p_scene_locked" w="0dp" layout_weight="1" marginLeft="4dp" padding="12dp 9dp" clickable="true">
+                                <text id="p_scene_locked_t" text="锁屏时" textSize="12sp" textStyle="bold" textColor="#F8FAFC" />
+                                <text id="p_scene_locked_s" text="--" textSize="10sp" textColor="#94A3B8" marginTop="1dp" />
+                            </vertical>
+                        </horizontal>
                         <horizontal w="*">
                             <vertical id="p_chatgpt_session" layout_weight="1" marginRight="5dp" padding="16dp 14dp" clickable="true">
                                 <horizontal gravity="center_vertical">
@@ -632,12 +654,22 @@ const tileIds = [
     "v_chatgpt_session", "v_gemini_session", "v_chatgpt_voice", "v_off",
     "p_chatgpt_session", "p_gemini_session", "p_chatgpt_voice", "p_off"
 ];
+const sceneTabIds = [
+    "v_scene_unlocked", "v_scene_locked",
+    "p_scene_unlocked", "p_scene_locked"
+];
 const tileGlassOff = {};
 const tileGlassOn = {};
 tileIds.forEach(id => {
     const v = ui[id];
     tileGlassOff[id] = makeTrueLiquidGlass(v, 20, 0.0, getDark, getHasBg);
     tileGlassOn[id] = makeTrueLiquidGlass(v, 20, 2.0, getDark, getHasBg);
+});
+sceneTabIds.forEach(id => {
+    const v = ui[id];
+    tileGlassOff[id] = makeTrueLiquidGlass(v, 18, 0.0, getDark, getHasBg);
+    tileGlassOn[id] = makeTrueLiquidGlass(v, 18, 2.0, getDark, getHasBg);
+    attachSubtleTouch(v);
 });
 const xhighOptions = {
     app_xhigh: { label: "首轮极高", subtitle: "首轮极高 · xhigh" },
@@ -986,6 +1018,8 @@ function applyTextTheme() {
     ui.sum_p_lbl.setTextColor(tMuted);
     ui.sum_v_val.setTextColor(tPrimary);
     ui.sum_p_val.setTextColor(tPrimary);
+    ui.sum_v_sub.setTextColor(tMuted);
+    ui.sum_p_sub.setTextColor(tMuted);
     ui.status_subline.setTextColor(tMuted);
     ui.btn_restart_t.setTextColor(tPrimary);
 
@@ -1027,8 +1061,10 @@ startOpticalClock();
 let state = {
     running: false,
     pid: "",
-    voice: "chatgpt_session",
-    power: "gemini_session",
+    voiceUnlocked: "chatgpt_voice",
+    voiceLocked: "chatgpt_session",
+    powerUnlocked: "chatgpt_voice",
+    powerLocked: "chatgpt_session",
     delay: "0.25",
     xhighMode: "app_xhigh",
     wakeupUid: "",
@@ -1037,6 +1073,8 @@ let state = {
     shizukuOk: true,
     errorMsg: ""
 };
+let voiceScene = "unlocked";
+let powerScene = "unlocked";
 let isSyncingUi = false;
 let isBusy = false;
 
@@ -1103,13 +1141,31 @@ function paintTile(id, selected) {
     }
 }
 
+function paintSceneTab(id, selected, targetName) {
+    const dark = isDarkTheme;
+    const hasBg = getHasBg();
+    ui[id].setBackground(selected ? tileGlassOn[id] : tileGlassOff[id]);
+    ui[id + "_t"].setTextColor(LGColor.parseColor(selected
+        ? (dark ? "#FFFFFF" : "#0B1324")
+        : (dark ? (hasBg ? "#CBD5E1" : "#94A3B8") : "#475569")));
+    ui[id + "_s"].setText(shortLabel(targetName));
+    ui[id + "_s"].setTextColor(LGColor.parseColor(selected
+        ? (dark ? "#E2E8F0" : "#334155")
+        : (dark ? (hasBg ? "#94A3B8" : "#64748B") : "#64748B")));
+}
+
+function getEntrySceneTarget(entry, scene) {
+    if (entry === "voice") return scene === "locked" ? state.voiceLocked : state.voiceUnlocked;
+    return scene === "locked" ? state.powerLocked : state.powerUnlocked;
+}
+
 function renderUi() {
     isSyncingUi = true;
     const dark = isDarkTheme;
     try {
-        const subtitle = xhighOptions[state.xhighMode].subtitle;
-        ui.v_chatgpt_voice_s.setText(subtitle);
-        ui.p_chatgpt_voice_s.setText(subtitle);
+        const xhighSub = (xhighOptions[state.xhighMode] || xhighOptions.app_xhigh).subtitle;
+        ui.v_chatgpt_voice_s.setText(voiceScene === "locked" ? "锁屏需先解锁" : xhighSub);
+        ui.p_chatgpt_voice_s.setText(powerScene === "locked" ? "锁屏需先解锁" : xhighSub);
         Object.keys(xhighOptions).forEach(mode => {
             const id = "xhigh_" + mode;
             const selected = mode === state.xhighMode;
@@ -1125,6 +1181,8 @@ function renderUi() {
             ui.status_meta.setText("");
             ui.sum_v_val.setText("--");
             ui.sum_p_val.setText("--");
+            ui.sum_v_sub.setText("锁屏 · --");
+            ui.sum_p_sub.setText("锁屏 · --");
             ui.status_subline.setText("请先打开 Shizuku 启动服务并授权给 AutoJs6");
             ui.btn_toggle.setBackground(toggleGlassIdle);
             ui.btn_toggle_t.setTextColor(LGColor.parseColor(dark ? "#F8FAFC" : "#0F172A"));
@@ -1149,23 +1207,36 @@ function renderUi() {
             ui.btn_toggle_t.setText("启动语音唤醒转发");
         }
 
-        ui.sum_v_val.setText(shortLabel(state.voice));
-        ui.sum_p_val.setText(shortLabel(state.power));
+        ui.sum_v_val.setText(shortLabel(state.voiceUnlocked));
+        ui.sum_v_sub.setText(state.voiceUnlocked === state.voiceLocked
+            ? "全场景统一"
+            : ("锁屏 · " + shortLabel(state.voiceLocked)));
+        ui.sum_p_val.setText(shortLabel(state.powerUnlocked));
+        ui.sum_p_sub.setText(state.powerUnlocked === state.powerLocked
+            ? "全场景统一"
+            : ("锁屏 · " + shortLabel(state.powerLocked)));
 
         const roleName = state.role.indexOf("chatgpt") >= 0
             ? "ChatGPT"
             : (state.role.indexOf("googlequicksearchbox") >= 0 ? "Google / Gemini" : (state.role || "未读取"));
-        ui.status_subline.setText("系统默认助理：" + roleName + "  ·  跨 AI 自动热切");
+        ui.status_subline.setText("系统默认助理：" + roleName + "  ·  按锁屏状态独立分流");
 
-        paintTile("v_chatgpt_session", state.voice === "chatgpt_session");
-        paintTile("v_gemini_session", state.voice === "gemini_session");
-        paintTile("v_chatgpt_voice", state.voice === "chatgpt_voice");
-        paintTile("v_off", state.voice === "off");
+        paintSceneTab("v_scene_unlocked", voiceScene === "unlocked", state.voiceUnlocked);
+        paintSceneTab("v_scene_locked", voiceScene === "locked", state.voiceLocked);
+        paintSceneTab("p_scene_unlocked", powerScene === "unlocked", state.powerUnlocked);
+        paintSceneTab("p_scene_locked", powerScene === "locked", state.powerLocked);
 
-        paintTile("p_chatgpt_session", state.power === "chatgpt_session");
-        paintTile("p_gemini_session", state.power === "gemini_session");
-        paintTile("p_chatgpt_voice", state.power === "chatgpt_voice");
-        paintTile("p_off", state.power === "off");
+        const activeVoiceTarget = getEntrySceneTarget("voice", voiceScene);
+        paintTile("v_chatgpt_session", activeVoiceTarget === "chatgpt_session");
+        paintTile("v_gemini_session", activeVoiceTarget === "gemini_session");
+        paintTile("v_chatgpt_voice", activeVoiceTarget === "chatgpt_voice");
+        paintTile("v_off", activeVoiceTarget === "off");
+
+        const activePowerTarget = getEntrySceneTarget("power", powerScene);
+        paintTile("p_chatgpt_session", activePowerTarget === "chatgpt_session");
+        paintTile("p_gemini_session", activePowerTarget === "gemini_session");
+        paintTile("p_chatgpt_voice", activePowerTarget === "chatgpt_voice");
+        paintTile("p_off", activePowerTarget === "off");
 
         ui.delay_val_text.setText(state.delay + "s");
         ui.sb_delay.setProgress(delayToProgress(state.delay));
@@ -1196,13 +1267,21 @@ function fetchStatusAsync(hintToast) {
                 const pidM = mainPart.match(/pid=(\d+)/);
                 const voiceM = mainPart.match(/voice=([a-z_]+)/);
                 const powerM = mainPart.match(/power=([a-z_]+)/);
+                const vuM = mainPart.match(/voice_unlocked=([a-z_]+)/);
+                const vlM = mainPart.match(/voice_locked=([a-z_]+)/);
+                const puM = mainPart.match(/power_unlocked=([a-z_]+)/);
+                const plM = mainPart.match(/power_locked=([a-z_]+)/);
                 const delayM = mainPart.match(/delay=([0-9.]+)s/);
                 const xhighM = mainPart.match(/^VOICE_XHIGH_MODE=(app_xhigh|voice_xhigh|off)\s*$/m);
                 const uidM = mainPart.match(/WAKEUP_UID=(\d+)/);
 
+                const fallbackVoice = voiceM ? voiceM[1] : "chatgpt_voice";
+                const fallbackPower = powerM ? powerM[1] : "chatgpt_voice";
                 state.pid = pidM ? pidM[1] : "";
-                state.voice = voiceM ? voiceM[1] : "chatgpt_session";
-                state.power = powerM ? powerM[1] : "gemini_session";
+                state.voiceUnlocked = vuM ? vuM[1] : fallbackVoice;
+                state.voiceLocked = vlM ? vlM[1] : (fallbackVoice === "chatgpt_voice" ? "chatgpt_session" : fallbackVoice);
+                state.powerUnlocked = puM ? puM[1] : fallbackPower;
+                state.powerLocked = plM ? plM[1] : (fallbackPower === "chatgpt_voice" ? "chatgpt_session" : fallbackPower);
                 state.delay = delayM ? delayM[1] : "0.25";
                 state.xhighMode = xhighM ? xhighM[1] : "app_xhigh";
                 state.wakeupUid = uidM ? uidM[1] : "";
@@ -1267,33 +1346,53 @@ ui.btn_toggle.click(() => {
 
 ui.btn_restart.click(() => runActionAsync("sh " + LG_SCRIPT + " restart", "已重启"));
 
+function sceneTitle(scene) {
+    return scene === "locked" ? "锁屏时" : "解锁后";
+}
+
+function setRouteTarget(entry, scene, target) {
+    const entryName = entry === "voice" ? "语音" : "电源键";
+    runActionAsync(
+        "sh " + LG_SCRIPT + " set-route " + entry + " " + scene + " " + target,
+        entryName + "·" + sceneTitle(scene) + " → " + shortLabel(target),
+        "CONFIG_SAVED: route=" + entry + "_" + scene + "=" + target
+    );
+}
+
+ui.v_scene_unlocked.click(() => { voiceScene = "unlocked"; renderUi(); });
+ui.v_scene_locked.click(() => { voiceScene = "locked"; renderUi(); });
+ui.p_scene_unlocked.click(() => { powerScene = "unlocked"; renderUi(); });
+ui.p_scene_locked.click(() => { powerScene = "locked"; renderUi(); });
+
 ui.btn_test_voice.click(() => {
-    if (state.voice === "off") {
-        toast("当前语音唤醒为原厂小布");
+    const t = getEntrySceneTarget("voice", voiceScene);
+    if (t === "off") {
+        toast("语音·" + sceneTitle(voiceScene) + " 当前为原厂小布");
         return;
     }
-    toast("测试：" + shortLabel(state.voice));
-    threads.start(() => { runShizuku("sh " + LG_SCRIPT + " test voice"); });
+    toast("测试 语音·" + sceneTitle(voiceScene) + "：" + shortLabel(t));
+    threads.start(() => { runShizuku("sh " + LG_SCRIPT + " test voice " + voiceScene); });
 });
 
 ui.btn_test_power.click(() => {
-    if (state.power === "off") {
-        toast("当前电源键为原厂小布");
+    const t = getEntrySceneTarget("power", powerScene);
+    if (t === "off") {
+        toast("电源键·" + sceneTitle(powerScene) + " 当前为原厂小布");
         return;
     }
-    toast("测试：" + shortLabel(state.power));
-    threads.start(() => { runShizuku("sh " + LG_SCRIPT + " test power"); });
+    toast("测试 电源键·" + sceneTitle(powerScene) + "：" + shortLabel(t));
+    threads.start(() => { runShizuku("sh " + LG_SCRIPT + " test power " + powerScene); });
 });
 
-ui.v_chatgpt_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice chatgpt_session", "语音 → ChatGPT 浮层"));
-ui.v_gemini_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice gemini_session", "语音 → Gemini 浮层"));
-ui.v_chatgpt_voice.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice chatgpt_voice", "语音 → ChatGPT 全屏"));
-ui.v_off.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice off", "语音 → 原厂小布"));
+ui.v_chatgpt_session.click(() => setRouteTarget("voice", voiceScene, "chatgpt_session"));
+ui.v_gemini_session.click(() => setRouteTarget("voice", voiceScene, "gemini_session"));
+ui.v_chatgpt_voice.click(() => setRouteTarget("voice", voiceScene, "chatgpt_voice"));
+ui.v_off.click(() => setRouteTarget("voice", voiceScene, "off"));
 
-ui.p_chatgpt_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target chatgpt_session", "电源键 → ChatGPT 浮层"));
-ui.p_gemini_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target gemini_session", "电源键 → Gemini 浮层"));
-ui.p_chatgpt_voice.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target chatgpt_voice", "电源键 → ChatGPT 全屏"));
-ui.p_off.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target off", "电源键 → 原厂小布"));
+ui.p_chatgpt_session.click(() => setRouteTarget("power", powerScene, "chatgpt_session"));
+ui.p_gemini_session.click(() => setRouteTarget("power", powerScene, "gemini_session"));
+ui.p_chatgpt_voice.click(() => setRouteTarget("power", powerScene, "chatgpt_voice"));
+ui.p_off.click(() => setRouteTarget("power", powerScene, "off"));
 
 Object.keys(xhighOptions).forEach(mode => {
     ui["xhigh_" + mode].click(() => runActionAsync(

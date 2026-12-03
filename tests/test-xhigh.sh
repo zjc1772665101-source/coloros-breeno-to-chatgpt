@@ -167,4 +167,38 @@ showing=false
 wakefulness=Asleep
 if screen_is_unlocked; then fail 'allowed asleep screen'; fi
 
-printf 'PASS: single-line XML, coordinates, cache invalidation, flash xhigh/Pro feedback, lock-screen checks\n'
+# 测试 4 场景独立路由分流与旧版配置平滑迁移。
+tmp_conf="./_tmp_test_routes.conf"
+trap 'rm -f "$tmp_cache" "${tmp_cache}."* "$tmp_conf" "${tmp_conf}."*' EXIT
+CONF_FILE="$tmp_conf"
+printf 'VOICE_TARGET="chatgpt_voice"\nPOWER_TARGET="gemini_session"\nHANDOFF_DELAY="0.15"\n' > "$tmp_conf"
+load_conf
+assert_equal "$VOICE_UNLOCKED_TARGET:$VOICE_LOCKED_TARGET" 'chatgpt_voice:chatgpt_session'
+assert_equal "$POWER_UNLOCKED_TARGET:$POWER_LOCKED_TARGET" 'gemini_session:gemini_session'
+
+# 语音唤醒：解锁走全屏，锁屏走浮层
+wakefulness=Awake; showing=false
+resolve_route_target voice
+assert_equal "$RESOLVED_TARGET:$ROUTE_SCREEN_STATE" 'chatgpt_voice:unlocked'
+showing=true
+resolve_route_target voice
+assert_equal "$RESOLVED_TARGET:$ROUTE_SCREEN_STATE" 'chatgpt_session:locked'
+
+# 电源键：解锁与锁屏同目标时直接零开销返回 any
+resolve_route_target power
+assert_equal "$RESOLVED_TARGET:$ROUTE_SCREEN_STATE" 'gemini_session:any'
+
+# 独立调节后持久化再读回
+POWER_UNLOCKED_TARGET="chatgpt_voice"
+POWER_LOCKED_TARGET="off"
+save_conf
+load_conf
+assert_equal "$POWER_UNLOCKED_TARGET:$POWER_LOCKED_TARGET" 'chatgpt_voice:off'
+wakefulness=Awake; showing=false
+resolve_route_target power
+assert_equal "$RESOLVED_TARGET:$ROUTE_SCREEN_STATE" 'chatgpt_voice:unlocked'
+showing=true
+resolve_route_target power
+assert_equal "$RESOLVED_TARGET:$ROUTE_SCREEN_STATE" 'off:locked'
+
+printf 'PASS: single-line XML, coordinates, cache invalidation, flash xhigh/Pro feedback, 4-scene routing, lock-screen checks\n'

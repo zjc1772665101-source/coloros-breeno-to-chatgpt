@@ -12,11 +12,17 @@
 #   chatgpt_voice   -> ChatGPT 全屏语音通话（根据 VOICE_XHIGH_MODE 启动）
 #   off             -> 不拦截，保留原厂小布助手
 
-# 1. 语音唤醒（喊“你好小布 / 小布小布”）的默认目标
-VOICE_TARGET="chatgpt_session"
+# 1. 语音唤醒（喊“你好小布 / 小布小布”）的默认目标（解锁亮屏 / 锁屏息屏独立可调）
+VOICE_UNLOCKED_TARGET="chatgpt_voice"
+VOICE_LOCKED_TARGET="chatgpt_session"
 
-# 2. 长按电源键 0.5 秒的默认目标（不影响电源键+音量上关机）
-POWER_TARGET="gemini_session"
+# 2. 长按电源键 0.5 秒的默认目标（不影响电源键+音量上关机；解锁亮屏 / 锁屏息屏独立可调）
+POWER_UNLOCKED_TARGET="chatgpt_voice"
+POWER_LOCKED_TARGET="chatgpt_session"
+
+# 兼容旧版单字段变量（运行时自动同步为对应解锁态目标）
+VOICE_TARGET="$VOICE_UNLOCKED_TARGET"
+POWER_TARGET="$POWER_UNLOCKED_TARGET"
 
 # 掐断小布后等待麦克风释放的时间（秒）。若偶发未收音，可调至 0.35 ~ 0.45
 HANDOFF_DELAY="0.25"
@@ -40,8 +46,22 @@ XHIGH_PID_FILE="/data/local/tmp/breeno2chatgpt.xhigh.pid"
 XHIGH_UI_FILE="/data/local/tmp/breeno2chatgpt.ui.xml"
 XHIGH_CACHE_FILE="/data/local/tmp/breeno2chatgpt.coords.conf"
 
+normalize_target() {
+    case "$1" in
+        chatgpt_session|gemini_session|chatgpt_voice|off) printf '%s\n' "$1" ;;
+        gemini) printf 'gemini_session\n' ;;
+        *) printf '%s\n' "${2:-off}" ;;
+    esac
+}
+
 load_conf() {
     VOICE_XHIGH_MODE="$DEFAULT_VOICE_XHIGH_MODE"
+    VOICE_TARGET=""
+    POWER_TARGET=""
+    VOICE_UNLOCKED_TARGET=""
+    VOICE_LOCKED_TARGET=""
+    POWER_UNLOCKED_TARGET=""
+    POWER_LOCKED_TARGET=""
     if [ -f "$CONF_FILE" ]; then
         . "$CONF_FILE"
         # 兼容旧版配置字段平滑迁移
@@ -51,14 +71,50 @@ load_conf() {
         if [ -z "${POWER_TARGET:-}" ]; then
             if [ "${INTERCEPT_POWER_LONG_PRESS:-1}" = "0" ]; then
                 POWER_TARGET="off"
-            else
-                POWER_TARGET="${LAUNCH_MODE:-gemini_session}"
+            elif [ -n "${LAUNCH_MODE:-}" ]; then
+                POWER_TARGET="$LAUNCH_MODE"
             fi
         fi
     fi
-    # 兼容简写 gemini -> gemini_session
-    [ "$VOICE_TARGET" = "gemini" ] && VOICE_TARGET="gemini_session"
-    [ "$POWER_TARGET" = "gemini" ] && POWER_TARGET="gemini_session"
+
+    # 若配置文件尚未含 4 场景字段，则从旧 VOICE_TARGET / POWER_TARGET 平滑迁移：
+    # 旧目标为 chatgpt_voice 时，锁屏态自动智能迁为 chatgpt_session（锁屏免解锁浮层）。
+    if [ -z "$VOICE_UNLOCKED_TARGET" ]; then
+        VOICE_UNLOCKED_TARGET="${VOICE_TARGET:-chatgpt_voice}"
+    fi
+    if [ -z "$VOICE_LOCKED_TARGET" ]; then
+        if [ -n "$VOICE_TARGET" ]; then
+            if [ "$VOICE_TARGET" = "chatgpt_voice" ]; then
+                VOICE_LOCKED_TARGET="chatgpt_session"
+            else
+                VOICE_LOCKED_TARGET="$VOICE_TARGET"
+            fi
+        else
+            VOICE_LOCKED_TARGET="chatgpt_session"
+        fi
+    fi
+    if [ -z "$POWER_UNLOCKED_TARGET" ]; then
+        POWER_UNLOCKED_TARGET="${POWER_TARGET:-chatgpt_voice}"
+    fi
+    if [ -z "$POWER_LOCKED_TARGET" ]; then
+        if [ -n "$POWER_TARGET" ]; then
+            if [ "$POWER_TARGET" = "chatgpt_voice" ]; then
+                POWER_LOCKED_TARGET="chatgpt_session"
+            else
+                POWER_LOCKED_TARGET="$POWER_TARGET"
+            fi
+        else
+            POWER_LOCKED_TARGET="chatgpt_session"
+        fi
+    fi
+
+    VOICE_UNLOCKED_TARGET="$(normalize_target "$VOICE_UNLOCKED_TARGET" chatgpt_voice)"
+    VOICE_LOCKED_TARGET="$(normalize_target "$VOICE_LOCKED_TARGET" chatgpt_session)"
+    POWER_UNLOCKED_TARGET="$(normalize_target "$POWER_UNLOCKED_TARGET" chatgpt_voice)"
+    POWER_LOCKED_TARGET="$(normalize_target "$POWER_LOCKED_TARGET" chatgpt_session)"
+    VOICE_TARGET="$VOICE_UNLOCKED_TARGET"
+    POWER_TARGET="$POWER_UNLOCKED_TARGET"
+
     case "$VOICE_XHIGH_MODE" in
         app_xhigh|voice_xhigh|off) ;;
         *) VOICE_XHIGH_MODE="app_xhigh" ;;
@@ -66,9 +122,40 @@ load_conf() {
 }
 
 save_conf() {
-    printf 'VOICE_TARGET="%s"\nPOWER_TARGET="%s"\nHANDOFF_DELAY="%s"\nVOICE_XHIGH_MODE="%s"\n' \
-        "$VOICE_TARGET" "$POWER_TARGET" "$HANDOFF_DELAY" "$VOICE_XHIGH_MODE" > "${CONF_FILE}.$$" &&
+    VOICE_TARGET="$VOICE_UNLOCKED_TARGET"
+    POWER_TARGET="$POWER_UNLOCKED_TARGET"
+    printf 'VOICE_TARGET="%s"\nPOWER_TARGET="%s"\nVOICE_UNLOCKED_TARGET="%s"\nVOICE_LOCKED_TARGET="%s"\nPOWER_UNLOCKED_TARGET="%s"\nPOWER_LOCKED_TARGET="%s"\nHANDOFF_DELAY="%s"\nVOICE_XHIGH_MODE="%s"\n' \
+        "$VOICE_TARGET" "$POWER_TARGET" "$VOICE_UNLOCKED_TARGET" "$VOICE_LOCKED_TARGET" "$POWER_UNLOCKED_TARGET" "$POWER_LOCKED_TARGET" "$HANDOFF_DELAY" "$VOICE_XHIGH_MODE" > "${CONF_FILE}.$$" &&
         mv -f "${CONF_FILE}.$$" "$CONF_FILE"
+}
+
+resolve_route_target() {
+    ROUTE_SCREEN_STATE="any"
+    RESOLVED_TARGET="off"
+    case "$1" in
+        voice)
+            u_target="$VOICE_UNLOCKED_TARGET"
+            l_target="$VOICE_LOCKED_TARGET"
+            ;;
+        power)
+            u_target="$POWER_UNLOCKED_TARGET"
+            l_target="$POWER_LOCKED_TARGET"
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+    if [ "$u_target" = "$l_target" ]; then
+        RESOLVED_TARGET="$u_target"
+        return 0
+    fi
+    if screen_is_unlocked; then
+        ROUTE_SCREEN_STATE="unlocked"
+        RESOLVED_TARGET="$u_target"
+    else
+        ROUTE_SCREEN_STATE="locked"
+        RESOLVED_TARGET="$l_target"
+    fi
 }
 
 log_msg() {
@@ -696,7 +783,7 @@ trigger_handoff() {
 run_daemon() {
     echo "$$" > "$PID_FILE"
     WAKEUP_UID="$(get_wakeup_uid)"
-    log_msg "守护进程已启动 (PID=$$, UID=$(id -u), WAKEUP_UID=${WAKEUP_UID:-unknown}, VOICE=$VOICE_TARGET, POWER=$POWER_TARGET)"
+    log_msg "守护进程已启动 (PID=$$, UID=$(id -u), WAKEUP_UID=${WAKEUP_UID:-unknown}, V=${VOICE_UNLOCKED_TARGET}/${VOICE_LOCKED_TARGET}, P=${POWER_UNLOCKED_TARGET}/${POWER_LOCKED_TARGET})"
 
     LAST_TRIGGER_EPOCH=0
     LAST_WAKE_MARKER=0
@@ -754,19 +841,18 @@ run_daemon() {
         esac
 
         if [ -n "$matched" ]; then
-            load_conf
-            chosen_target="off"
-            if [ "$source_kind" = "voice" ]; then
-                chosen_target="$VOICE_TARGET"
-            elif [ "$source_kind" = "power" ]; then
-                chosen_target="$POWER_TARGET"
-            fi
-
-            if [ "$chosen_target" != "off" ] && [ -n "$chosen_target" ]; then
-                diff_trig=$((now - LAST_TRIGGER_EPOCH))
-                if [ "$diff_trig" -ge "$DEBOUNCE_SEC" ] || [ "$diff_trig" -lt 0 ]; then
+            diff_trig=$((now - LAST_TRIGGER_EPOCH))
+            if [ "$diff_trig" -ge "$DEBOUNCE_SEC" ] || [ "$diff_trig" -lt 0 ]; then
+                load_conf
+                resolve_route_target "$source_kind"
+                chosen_target="$RESOLVED_TARGET"
+                if [ "$chosen_target" != "off" ] && [ -n "$chosen_target" ]; then
                     LAST_TRIGGER_EPOCH="$now"
-                    trigger_handoff "$matched" "$chosen_target"
+                    route_tag="$matched"
+                    if [ "$ROUTE_SCREEN_STATE" != "any" ]; then
+                        route_tag="${matched}:${ROUTE_SCREEN_STATE}"
+                    fi
+                    trigger_handoff "$route_tag" "$chosen_target"
                 fi
             fi
         fi
@@ -804,10 +890,11 @@ start_daemon() {
 
 show_status() {
     if is_running; then
-        echo "STATUS=RUNNING pid=$(cat "$PID_FILE") voice=$VOICE_TARGET power=$POWER_TARGET delay=${HANDOFF_DELAY}s"
+        echo "STATUS=RUNNING pid=$(cat "$PID_FILE") voice=$VOICE_UNLOCKED_TARGET power=$POWER_UNLOCKED_TARGET delay=${HANDOFF_DELAY}s"
     else
-        echo "STATUS=STOPPED voice=$VOICE_TARGET power=$POWER_TARGET delay=${HANDOFF_DELAY}s"
+        echo "STATUS=STOPPED voice=$VOICE_UNLOCKED_TARGET power=$POWER_UNLOCKED_TARGET delay=${HANDOFF_DELAY}s"
     fi
+    echo "ROUTES voice_unlocked=$VOICE_UNLOCKED_TARGET voice_locked=$VOICE_LOCKED_TARGET power_unlocked=$POWER_UNLOCKED_TARGET power_locked=$POWER_LOCKED_TARGET"
     echo "VOICE_XHIGH_MODE=$VOICE_XHIGH_MODE"
     echo "WAKEUP_UID=$(get_wakeup_uid)"
     echo "--- RECENT LOG ---"
@@ -828,33 +915,73 @@ case "${1:-status}" in
         echo "TEST_DONE (target=chatgpt_voice mode=$VOICE_XHIGH_MODE)"
         ;;
     test)
-        test_target="${2:-$VOICE_TARGET}"
-        [ "$test_target" = "voice" ] && test_target="$VOICE_TARGET"
-        [ "$test_target" = "power" ] && test_target="$POWER_TARGET"
-        log_msg "手动测试触发 (target=$test_target)"
+        test_entry="${2:-voice}"
+        test_scene="${3:-}"
+        case "$test_entry:$test_scene" in
+            voice:unlocked) test_target="$VOICE_UNLOCKED_TARGET" ;;
+            voice:locked)   test_target="$VOICE_LOCKED_TARGET" ;;
+            power:unlocked) test_target="$POWER_UNLOCKED_TARGET" ;;
+            power:locked)   test_target="$POWER_LOCKED_TARGET" ;;
+            voice:)         resolve_route_target voice; test_target="$RESOLVED_TARGET" ;;
+            power:)         resolve_route_target power; test_target="$RESOLVED_TARGET" ;;
+            *)              test_target="$(normalize_target "$test_entry" "$VOICE_UNLOCKED_TARGET")" ;;
+        esac
+        log_msg "手动测试触发 (entry=$test_entry scene=${test_scene:-auto} target=$test_target)"
         trigger_handoff "manual_test" "$test_target"
         echo "TEST_DONE (target=$test_target)"
         ;;
-    set-voice)
-        VOICE_TARGET="${2:-chatgpt_session}"
-        [ "$VOICE_TARGET" = "gemini" ] && VOICE_TARGET="gemini_session"
-        save_conf
-        case "$VOICE_TARGET" in
+    set-route)
+        entry="${2:-}"
+        scene="${3:-}"
+        raw_target="${4:-}"
+        case "$raw_target" in
+            chatgpt_session|gemini_session|gemini|chatgpt_voice|off)
+                norm_target="$(normalize_target "$raw_target" off)"
+                ;;
+            *)
+                echo "用法: sh $SCRIPT_PATH set-route <voice|power> <unlocked|locked> <chatgpt_session|gemini_session|chatgpt_voice|off>" >&2
+                exit 2
+                ;;
+        esac
+        case "$entry:$scene" in
+            voice:unlocked) VOICE_UNLOCKED_TARGET="$norm_target" ;;
+            voice:locked)   VOICE_LOCKED_TARGET="$norm_target" ;;
+            power:unlocked) POWER_UNLOCKED_TARGET="$norm_target" ;;
+            power:locked)   POWER_LOCKED_TARGET="$norm_target" ;;
+            *)
+                echo "用法: sh $SCRIPT_PATH set-route <voice|power> <unlocked|locked> <chatgpt_session|gemini_session|chatgpt_voice|off>" >&2
+                exit 2
+                ;;
+        esac
+        save_conf || exit 1
+        case "$norm_target" in
             chatgpt_session) ensure_assistant_role "com.openai.chatgpt" ;;
             gemini_session)  ensure_assistant_role "com.google.android.googlequicksearchbox" ;;
         esac
-        echo "CONFIG_SAVED: voice=$VOICE_TARGET power=$POWER_TARGET delay=$HANDOFF_DELAY"
+        echo "CONFIG_SAVED: route=${entry}_${scene}=${norm_target}"
+        ;;
+    set-voice)
+        norm_target="$(normalize_target "${2:-chatgpt_session}" chatgpt_session)"
+        VOICE_UNLOCKED_TARGET="$norm_target"
+        VOICE_LOCKED_TARGET="$norm_target"
+        save_conf
+        case "$norm_target" in
+            chatgpt_session) ensure_assistant_role "com.openai.chatgpt" ;;
+            gemini_session)  ensure_assistant_role "com.google.android.googlequicksearchbox" ;;
+        esac
+        echo "CONFIG_SAVED: voice=$VOICE_UNLOCKED_TARGET/$VOICE_LOCKED_TARGET power=$POWER_UNLOCKED_TARGET/$POWER_LOCKED_TARGET delay=$HANDOFF_DELAY"
         ;;
     set-power-target)
-        POWER_TARGET="${2:-gemini_session}"
-        [ "$POWER_TARGET" = "gemini" ] && POWER_TARGET="gemini_session"
+        norm_target="$(normalize_target "${2:-gemini_session}" gemini_session)"
+        POWER_UNLOCKED_TARGET="$norm_target"
+        POWER_LOCKED_TARGET="$norm_target"
         save_conf
-        echo "CONFIG_SAVED: voice=$VOICE_TARGET power=$POWER_TARGET delay=$HANDOFF_DELAY"
+        echo "CONFIG_SAVED: voice=$VOICE_UNLOCKED_TARGET/$VOICE_LOCKED_TARGET power=$POWER_UNLOCKED_TARGET/$POWER_LOCKED_TARGET delay=$HANDOFF_DELAY"
         ;;
     set-delay)
         HANDOFF_DELAY="${2:-0.25}"
         save_conf
-        echo "CONFIG_SAVED: voice=$VOICE_TARGET power=$POWER_TARGET delay=$HANDOFF_DELAY"
+        echo "CONFIG_SAVED: voice=$VOICE_UNLOCKED_TARGET/$VOICE_LOCKED_TARGET power=$POWER_UNLOCKED_TARGET/$POWER_LOCKED_TARGET delay=$HANDOFF_DELAY"
         ;;
     set-xhigh)
         case "${2:-}" in
@@ -866,22 +993,25 @@ case "${1:-status}" in
         ;;
     # 保留旧命令兼容
     set-mode)
-        VOICE_TARGET="${2:-chatgpt_session}"
-        [ "$VOICE_TARGET" = "gemini" ] && VOICE_TARGET="gemini_session"
+        norm_target="$(normalize_target "${2:-chatgpt_session}" chatgpt_session)"
+        VOICE_UNLOCKED_TARGET="$norm_target"
+        VOICE_LOCKED_TARGET="$norm_target"
         [ -n "${3:-}" ] && HANDOFF_DELAY="$3"
         save_conf
-        echo "CONFIG_SAVED: voice=$VOICE_TARGET power=$POWER_TARGET delay=$HANDOFF_DELAY"
+        echo "CONFIG_SAVED: voice=$VOICE_UNLOCKED_TARGET/$VOICE_LOCKED_TARGET power=$POWER_UNLOCKED_TARGET/$POWER_LOCKED_TARGET delay=$HANDOFF_DELAY"
         ;;
     set-power)
         if [ "${2:-1}" = "0" ]; then
-            POWER_TARGET="off"
+            POWER_UNLOCKED_TARGET="off"
+            POWER_LOCKED_TARGET="off"
         else
-            [ "$POWER_TARGET" = "off" ] && POWER_TARGET="$VOICE_TARGET"
+            [ "$POWER_UNLOCKED_TARGET" = "off" ] && POWER_UNLOCKED_TARGET="$VOICE_UNLOCKED_TARGET"
+            [ "$POWER_LOCKED_TARGET" = "off" ] && POWER_LOCKED_TARGET="$VOICE_LOCKED_TARGET"
         fi
         save_conf
-        echo "CONFIG_SAVED: voice=$VOICE_TARGET power=$POWER_TARGET delay=$HANDOFF_DELAY"
+        echo "CONFIG_SAVED: voice=$VOICE_UNLOCKED_TARGET/$VOICE_LOCKED_TARGET power=$POWER_UNLOCKED_TARGET/$POWER_LOCKED_TARGET delay=$HANDOFF_DELAY"
         ;;
     *)
-        echo "用法: sh $SCRIPT_PATH {start|stop|restart|status|test [voice|power|target]|test-xhigh|set-xhigh <app_xhigh|voice_xhigh|off>|set-voice <target>|set-power-target <target>|set-delay <sec>}"
+        echo "用法: sh $SCRIPT_PATH {start|stop|restart|status|test [voice|power [unlocked|locked]]|test-xhigh|set-route <voice|power> <unlocked|locked> <target>|set-xhigh <app_xhigh|voice_xhigh|off>|set-voice <target>|set-power-target <target>|set-delay <sec>}"
         ;;
 esac
