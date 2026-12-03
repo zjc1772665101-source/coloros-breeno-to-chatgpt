@@ -563,7 +563,23 @@ ui.layout(
                         </horizontal>
                     </vertical>
 
-                    {/* 卡片 5：高通透无框日志卡 */}
+                    <text id="sec_xhigh" text="ChatGPT 全屏 · 思考强度（xhigh）" textSize="12sp" textStyle="bold" textColor="#94A3B8" margin="8dp 18dp 0dp 8dp" />
+                    <vertical id="card_xhigh" w="*" padding="12dp 14dp">
+                        <horizontal w="*">
+                            <frame id="xhigh_app_xhigh" w="0dp" layout_weight="1" marginRight="4dp" clickable="true">
+                                <text id="xhigh_app_xhigh_t" w="*" text="首轮极高" textSize="12sp" textStyle="bold" gravity="center" padding="0dp 11dp" />
+                            </frame>
+                            <frame id="xhigh_voice_xhigh" w="0dp" layout_weight="1" marginLeft="2dp" marginRight="2dp" clickable="true">
+                                <text id="xhigh_voice_xhigh_t" w="*" text="秒开再切" textSize="12sp" textStyle="bold" gravity="center" padding="0dp 11dp" />
+                            </frame>
+                            <frame id="xhigh_off" w="0dp" layout_weight="1" marginLeft="4dp" clickable="true">
+                                <text id="xhigh_off_t" w="*" text="原样 /voice" textSize="12sp" textStyle="bold" gravity="center" padding="0dp 11dp" />
+                            </frame>
+                        </horizontal>
+                        <text id="xhigh_note" text="仅作用于「ChatGPT 全屏」（系统浮层无强度滑块），自动锁定 6 极高且绝不误选 Pro" textSize="11sp" textColor="#94A3B8" margin="6dp 8dp 6dp 0dp" />
+                    </vertical>
+
+                    {/* 运行日志 */}
                     <horizontal margin="8dp 18dp 4dp 8dp" gravity="center_vertical">
                         <text id="sec_log" text="运行日志" textSize="12sp" textStyle="bold" textColor="#94A3B8" layout_weight="1" />
                         <text id="btn_copy_log" text="复制" textSize="12sp" textStyle="bold" textColor="#F1F5F9" padding="8dp 2dp" clickable="true" />
@@ -601,6 +617,7 @@ ui.card_hero.setBackground(makeTrueLiquidGlass(ui.card_hero, 32, 1.0, getDark, g
 ui.card_voice.setBackground(makeTrueLiquidGlass(ui.card_voice, 32, 1.0, getDark, getHasBg));
 ui.card_power.setBackground(makeTrueLiquidGlass(ui.card_power, 32, 1.0, getDark, getHasBg));
 ui.card_tuning.setBackground(makeTrueLiquidGlass(ui.card_tuning, 32, 1.0, getDark, getHasBg));
+ui.card_xhigh.setBackground(makeTrueLiquidGlass(ui.card_xhigh, 32, 1.0, getDark, getHasBg));
 ui.card_log.setBackground(makeTrueLiquidGlass(ui.card_log, 30, 1.0, getDark, getHasBg));
 
 ui.btn_bg.setBackground(makeTrueLiquidGlass(ui.btn_bg, 99, 1.0, getDark, getHasBg));
@@ -621,6 +638,18 @@ tileIds.forEach(id => {
     const v = ui[id];
     tileGlassOff[id] = makeTrueLiquidGlass(v, 20, 0.0, getDark, getHasBg);
     tileGlassOn[id] = makeTrueLiquidGlass(v, 20, 2.0, getDark, getHasBg);
+});
+const xhighOptions = {
+    app_xhigh: { label: "首轮极高", subtitle: "首轮极高 · xhigh" },
+    voice_xhigh: { label: "秒开再切", subtitle: "秒开切极高 · xhigh" },
+    off: { label: "原样 /voice", subtitle: "官方 /voice 页" }
+};
+Object.keys(xhighOptions).forEach(mode => {
+    const id = "xhigh_" + mode;
+    const view = ui[id];
+    tileGlassOff[id] = makeTrueLiquidGlass(view, 99, 0.0, getDark, getHasBg);
+    tileGlassOn[id] = makeTrueLiquidGlass(view, 99, 2.0, getDark, getHasBg);
+    attachSubtleTouch(view);
 });
 const toggleGlassIdle = makeTrueLiquidGlass(ui.btn_toggle, 99, 2.0, getDark, getHasBg);
 const toggleGlassActive = makeTrueLiquidGlass(ui.btn_toggle, 99, 3.0, getDark, getHasBg);
@@ -764,10 +793,10 @@ function openGalleryPicker() {
         activity.startActivityForResult(intent, REQ_PICK_BG);
     } catch (e) {
         try {
-            const intent = new LGIntent(LGIntent.ACTION_GET_CONTENT);
-            intent.setType("image/*");
-            intent.addCategory(LGIntent.CATEGORY_OPENABLE);
-            activity.startActivityForResult(intent, REQ_PICK_BG);
+            const fallbackIntent = new LGIntent(LGIntent.ACTION_GET_CONTENT);
+            fallbackIntent.setType("image/*");
+            fallbackIntent.addCategory(LGIntent.CATEGORY_OPENABLE);
+            activity.startActivityForResult(fallbackIntent, REQ_PICK_BG);
         } catch (e2) {
             toast("无法打开相册：" + e2);
         }
@@ -963,12 +992,14 @@ function applyTextTheme() {
     ui.sec_voice.setTextColor(tSecond);
     ui.sec_power.setTextColor(tSecond);
     ui.sec_tuning.setTextColor(tSecond);
+    ui.sec_xhigh.setTextColor(tSecond);
     ui.sec_log.setTextColor(tSecond);
     ui.btn_test_voice.setTextColor(tPrimary);
     ui.btn_test_power.setTextColor(tPrimary);
     ui.btn_copy_log.setTextColor(tPrimary);
 
     ui.delay_desc.setTextColor(tMuted);
+    ui.xhigh_note.setTextColor(tMuted);
     ui.delay_val_text.setTextColor(tPrimary);
     ui.lbl_fast.setTextColor(tMuted);
     ui.lbl_mid.setTextColor(tSecond);
@@ -999,6 +1030,7 @@ let state = {
     voice: "chatgpt_session",
     power: "gemini_session",
     delay: "0.25",
+    xhighMode: "app_xhigh",
     wakeupUid: "",
     role: "",
     logs: "",
@@ -1019,9 +1051,11 @@ function runShizuku(cmd) {
             return { ok: true, out: String(res || "") };
         }
         if (typeof shizuku === "object" && shizuku && typeof shizuku.execCommand === "function") {
-            const res = shizuku.execCommand(cmd);
-            if (res && res.error && String(res.error).trim()) return { ok: false, out: String(res.error) };
-            return { ok: true, out: String((res && res.result) || "") };
+            const commandResult = shizuku.execCommand(cmd);
+            if (commandResult && commandResult.error && String(commandResult.error).trim()) {
+                return { ok: false, out: String(commandResult.error) };
+            }
+            return { ok: true, out: String((commandResult && commandResult.result) || "") };
         }
         return { ok: false, out: "未检测到 AutoJs6 的 shizuku 接口" };
     } catch (e) {
@@ -1073,6 +1107,18 @@ function renderUi() {
     isSyncingUi = true;
     const dark = isDarkTheme;
     try {
+        const subtitle = xhighOptions[state.xhighMode].subtitle;
+        ui.v_chatgpt_voice_s.setText(subtitle);
+        ui.p_chatgpt_voice_s.setText(subtitle);
+        Object.keys(xhighOptions).forEach(mode => {
+            const id = "xhigh_" + mode;
+            const selected = mode === state.xhighMode;
+            ui[id].setSelected(selected);
+            ui[id].setBackground(selected ? tileGlassOn[id] : tileGlassOff[id]);
+            ui[id + "_t"].setTextColor(LGColor.parseColor(selected
+                ? (dark ? "#FFFFFF" : "#0B1324")
+                : (dark ? (getHasBg() ? "#D8E2EE" : "#CBD5E1") : "#334155")));
+        });
         if (!state.shizukuOk) {
             setDotColor(ui.status_dot, "#EF4444");
             ui.status_label.setText("Shizuku 未连接");
@@ -1151,12 +1197,14 @@ function fetchStatusAsync(hintToast) {
                 const voiceM = mainPart.match(/voice=([a-z_]+)/);
                 const powerM = mainPart.match(/power=([a-z_]+)/);
                 const delayM = mainPart.match(/delay=([0-9.]+)s/);
+                const xhighM = mainPart.match(/^VOICE_XHIGH_MODE=(app_xhigh|voice_xhigh|off)\s*$/m);
                 const uidM = mainPart.match(/WAKEUP_UID=(\d+)/);
 
                 state.pid = pidM ? pidM[1] : "";
                 state.voice = voiceM ? voiceM[1] : "chatgpt_session";
                 state.power = powerM ? powerM[1] : "gemini_session";
                 state.delay = delayM ? delayM[1] : "0.25";
+                state.xhighMode = xhighM ? xhighM[1] : "app_xhigh";
                 state.wakeupUid = uidM ? uidM[1] : "";
 
                 const logSplit = mainPart.split("--- RECENT LOG ---");
@@ -1172,21 +1220,23 @@ function fetchStatusAsync(hintToast) {
     });
 }
 
-function runActionAsync(shellCmd, okToast) {
+function runActionAsync(shellCmd, okToast, expectedOutput) {
     if (isBusy) {
         toast("请稍候...");
         return;
     }
     isBusy = true;
     threads.start(function () {
+        let success = false;
         try {
             const r = runShizuku(shellCmd);
-            if (!r.ok) {
+            success = r.ok && (!expectedOutput || r.out.indexOf(expectedOutput) >= 0);
+            if (!success) {
                 ui.run(() => toast("执行失败：" + r.out));
             }
         } finally {
             isBusy = false;
-            fetchStatusAsync(okToast);
+            fetchStatusAsync(success ? okToast : null);
         }
     });
 }
@@ -1244,6 +1294,14 @@ ui.p_chatgpt_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-
 ui.p_gemini_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target gemini_session", "电源键 → Gemini 浮层"));
 ui.p_chatgpt_voice.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target chatgpt_voice", "电源键 → ChatGPT 全屏"));
 ui.p_off.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target off", "电源键 → 原厂小布"));
+
+Object.keys(xhighOptions).forEach(mode => {
+    ui["xhigh_" + mode].click(() => runActionAsync(
+        "sh " + LG_SCRIPT + " set-xhigh " + mode,
+        "ChatGPT 全屏 · " + xhighOptions[mode].label,
+        "CONFIG_SAVED: VOICE_XHIGH_MODE=" + mode
+    ));
+});
 
 ui.sb_delay.setOnSeekBarChangeListener({
     onProgressChanged: function (seekbar, progress, fromUser) {

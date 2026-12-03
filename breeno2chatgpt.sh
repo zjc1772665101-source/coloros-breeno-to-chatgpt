@@ -9,7 +9,7 @@
 # 每个触发入口均可独立设置为以下 4 种目标之一：
 #   chatgpt_session -> ChatGPT 原生锁屏浮层（息屏免解锁直接开麦，失败自动回退 /voice）
 #   gemini_session  -> Gemini 原生锁屏浮层（息屏免解锁直接开麦，自动热切默认助理）
-#   chatgpt_voice   -> ChatGPT 全屏语音通话（/voice 深度链接）
+#   chatgpt_voice   -> ChatGPT 全屏语音通话（根据 VOICE_XHIGH_MODE 启动）
 #   off             -> 不拦截，保留原厂小布助手
 
 # 1. 语音唤醒（喊“你好小布 / 小布小布”）的默认目标
@@ -20,6 +20,9 @@ POWER_TARGET="gemini_session"
 
 # 掐断小布后等待麦克风释放的时间（秒）。若偶发未收音，可调至 0.35 ~ 0.45
 HANDOFF_DELAY="0.25"
+
+# ChatGPT 全屏思考强度：首轮极高 / 秒开再切 / 原样打开官方语音页
+DEFAULT_VOICE_XHIGH_MODE="app_xhigh"
 
 # 触发防抖时间（秒），防止同一次唤醒连续命中多条日志而重复拉起
 DEBOUNCE_SEC=3
@@ -33,8 +36,11 @@ SCRIPT_PATH="/data/local/tmp/breeno2chatgpt.sh"
 PID_FILE="/data/local/tmp/breeno2chatgpt.pid"
 LOG_FILE="/data/local/tmp/breeno2chatgpt.log"
 CONF_FILE="/data/local/tmp/breeno2chatgpt.conf"
+XHIGH_PID_FILE="/data/local/tmp/breeno2chatgpt.xhigh.pid"
+XHIGH_UI_FILE="/data/local/tmp/breeno2chatgpt.ui.xml"
 
 load_conf() {
+    VOICE_XHIGH_MODE="$DEFAULT_VOICE_XHIGH_MODE"
     if [ -f "$CONF_FILE" ]; then
         . "$CONF_FILE"
         # 兼容旧版配置字段平滑迁移
@@ -52,14 +58,17 @@ load_conf() {
     # 兼容简写 gemini -> gemini_session
     [ "$VOICE_TARGET" = "gemini" ] && VOICE_TARGET="gemini_session"
     [ "$POWER_TARGET" = "gemini" ] && POWER_TARGET="gemini_session"
+    case "$VOICE_XHIGH_MODE" in
+        app_xhigh|voice_xhigh|off) ;;
+        *) VOICE_XHIGH_MODE="app_xhigh" ;;
+    esac
 }
 
 save_conf() {
-    printf 'VOICE_TARGET="%s"\nPOWER_TARGET="%s"\nHANDOFF_DELAY="%s"\n' \
-        "$VOICE_TARGET" "$POWER_TARGET" "$HANDOFF_DELAY" > "$CONF_FILE"
+    printf 'VOICE_TARGET="%s"\nPOWER_TARGET="%s"\nHANDOFF_DELAY="%s"\nVOICE_XHIGH_MODE="%s"\n' \
+        "$VOICE_TARGET" "$POWER_TARGET" "$HANDOFF_DELAY" "$VOICE_XHIGH_MODE" > "${CONF_FILE}.$$" &&
+        mv -f "${CONF_FILE}.$$" "$CONF_FILE"
 }
-
-load_conf
 
 log_msg() {
     ts="$(date '+%m-%d %H:%M:%S')"
@@ -112,8 +121,291 @@ invoke_voice_session() {
     esac
 }
 
+launch_voice_link() {
+    if ! voice_result="$(am start -a android.intent.action.VIEW -d 'https://chatgpt.com/voice' com.openai.chatgpt 2>&1)"; then
+        log_msg "拉起 ChatGPT 全屏语音失败：$voice_result"
+        return 1
+    fi
+}
+
+screen_is_unlocked() {
+    dumpsys -t 1 power 2>/dev/null | awk '
+        /^[[:space:]]*mWakefulness=Awake[[:space:]]*$/ { awake = 1 }
+        /Display Power: state=(OFF|DOZE)/ { off = 1 }
+        END { exit !(awake && !off) }
+    ' || return 1
+    dumpsys -t 1 trust 2>/dev/null | awk '
+        /\(current\)/ && /deviceLocked=(0|false)([,[:space:]]|$)/ { unlocked = 1 }
+        END { exit !unlocked }
+    ' || return 1
+    dumpsys -t 1 window policy 2>/dev/null | awk '
+        /^[[:space:]]*KeyguardServiceDelegate:?[[:space:]]*$/ { in_keyguard = 1 }
+        in_keyguard && /^[[:space:]]*showing=false[[:space:]]*$/ { hidden = 1 }
+        /(^|[[:space:]])(mKeyguardShowing|mShowingLockscreen|mKeyguardOccluded|inputRestricted|mDreamingLockscreen)=true([[:space:]]|$)/ { blocked = 1 }
+        in_keyguard && /^[[:space:]]*(showing=true|screenState=SCREEN_STATE_OFF)[[:space:]]*$/ { blocked = 1 }
+        END { exit !(hidden && !blocked) }
+    '
+}
+
+# 拆开 uiautomator 的单行 XML。只输出 ChatGPT 的控件位置与识别到的档位。
+parse_chatgpt_ui() {
+    sed 's/<node /\
+<node /g' "$1" | awk '
+        function attr(node, name, prefix, value) {
+            prefix = " " name "=\""
+            if (!index(node, prefix)) return ""
+            value = substr(node, index(node, prefix) + length(prefix))
+            return substr(value, 1, index(value, "\"") - 1)
+        }
+        function level(label) {
+            label = tolower(label)
+            if (label ~ /(^|[^a-z])pro([^a-z]|$)/) return "pro"
+            if (label ~ /极高|extra[ -]+high|xhigh/) return "xhigh"
+            if (label ~ /即时|低|中|高|instant|low|medium|standard|high/) return "lower"
+            return "unknown"
+        }
+        /<\/hierarchy>/ { complete = 1 }
+        /^<node / {
+            sub(/>.*/, "")
+            if (attr($0, "package") != "com.openai.chatgpt" || attr($0, "enabled") == "false") next
+            bounds = attr($0, "bounds")
+            if (bounds !~ /^\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]$/) next
+            desc = tolower(attr($0, "content-desc"))
+            label = tolower(attr($0, "text"))
+            if (desc ~ /^(调整强度|adjust effort|effort)([^a-z]|$)/) {
+                effort = bounds; effort_level = level(desc); effort_count++
+            } else if (desc ~ /^(开始语音对话|start voice( conversation| mode)?|voice)$/) {
+                start = bounds; start_count++
+            } else if (desc ~ /^(调整智能级别|adjust intelligence( level)?)$/) {
+                slider = bounds; slider_count++
+            } else if (desc ~ /^(关闭|close)$/) {
+                close_button = bounds; close_count++
+            }
+            if (label ~ /^([0-9]+(\.[0-9]+)?[[:space:]]+)?(极高|pro|即时|低|中|高|instant|low|medium|standard|high|extra[ -]+high|xhigh)$/) {
+                split(bounds, box, /[^0-9]+/)
+                label_bottom[++labels] = box[5]
+                label_level[labels] = level(label)
+            }
+        }
+        END {
+            if (!complete) exit 1
+            if (effort_count == 1) print "effort", effort, effort_level
+            if (effort_count == 1 && !slider_count) print "dashboard", effort_level
+            if (start_count == 1) print "start", start
+            if (slider_count == 1) {
+                print "slider", slider
+                split(slider, box, /[^0-9]+/)
+                for (i = 1; i <= labels; i++) {
+                    gap = box[3] - label_bottom[i]
+                    if (gap >= 0 && gap <= 3 * (box[5] - box[3])) {
+                        if (selected && selected != label_level[i]) ambiguous = 1
+                        selected = label_level[i]
+                    }
+                }
+                if (selected && !ambiguous) print "selected", selected
+                if (close_count == 1) print "close", close_button
+            }
+        }
+    '
+}
+
+# 725‰ 对应第 4 格。所有微调位置都限制在已知 Pro 区域的左侧。
+point_in_bounds() {
+    printf '%s\n' "$1" | awk -v permille="${2:-500}" '
+        /^\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]$/ {
+            split($0, b, /[^0-9]+/)
+            if (b[4] <= b[2] || b[5] <= b[3]) exit 1
+            offset = (permille == "above" ? 500 : permille + 0)
+            x = int(b[2] + (b[4] - b[2]) * offset / 1000 + 0.5)
+            y = int((b[3] + b[5]) / 2)
+            if (permille == "above") y = b[3] - 2 * (b[5] - b[3])
+            if (y > 0) { print x, y; found = 1 }
+        }
+        END { if (!found) exit 1 }
+    '
+}
+
+next_xhigh_position() {
+    case "$1" in
+        pro)   [ "$2" -gt 575 ] && printf '%s\n' "$(($2 - 50))" ;;
+        lower) [ "$2" -lt 775 ] && printf '%s\n' "$(($2 + 50))" ;;
+        *) return 1 ;;
+    esac
+}
+
+xhigh_owned() {
+    IFS= read -r owner_pid 2>/dev/null < "$XHIGH_PID_FILE" && [ "$owner_pid" = "$$" ]
+}
+
+stop_xhigh_worker() {
+    previous_xhigh_pid=""
+    IFS= read -r worker_pid 2>/dev/null < "$XHIGH_PID_FILE" || return 0
+    case "$worker_pid" in ''|0*|*[!0-9]*) return 0 ;; esac
+    if xhigh_is_worker "$worker_pid"; then
+        kill "$worker_pid" 2>/dev/null && previous_xhigh_pid="$worker_pid"
+    fi
+    return 0
+}
+
+xhigh_is_worker() {
+    case "$(tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline")" in
+        "sh $SCRIPT_PATH _xhigh "*|"/system/bin/sh $SCRIPT_PATH _xhigh "*) return 0 ;;
+    esac
+    return 1
+}
+
+# /proc/uptime 提供单调时钟。uiautomator 等不到空闲时也受轮询时限约束。
+xhigh_now() {
+    IFS=' .' read -r up_seconds up_fraction up_rest < /proc/uptime || return 1
+    printf '%s\n' "$((up_seconds * 100 + 1${up_fraction} - 100))"
+}
+
+stop_ui_dump() {
+    if [ -n "$dump_pid" ]; then
+        kill -KILL "$dump_pid" 2>/dev/null
+        wait "$dump_pid" 2>/dev/null
+        dump_pid=""
+    fi
+}
+
+wait_for_chatgpt_ui() {
+    ui_deadline=$(( $(xhigh_now) + 500 ))
+    while xhigh_owned && [ "$(xhigh_now)" -lt "$ui_deadline" ]; do
+        : > "$XHIGH_UI_FILE" || return 1
+        uiautomator dump "$XHIGH_UI_FILE" >/dev/null 2>&1 &
+        dump_pid=$!
+        while kill -0 "$dump_pid" 2>/dev/null; do
+            if ! xhigh_owned || [ "$(xhigh_now)" -ge "$ui_deadline" ]; then
+                stop_ui_dump
+                return 1
+            fi
+            sleep 0.15
+        done
+        wait "$dump_pid" 2>/dev/null
+        dump_pid=""
+        ui_nodes="$(parse_chatgpt_ui "$XHIGH_UI_FILE")" || ui_nodes=""
+        if printf '%s\n' "$ui_nodes" | grep -Eq "^($1) "; then
+            return 0
+        fi
+        sleep 0.15
+    done
+    return 1
+}
+
+ui_value() {
+    printf '%s\n' "$ui_nodes" | awk -v key="$1" -v col="${2:-2}" '$1 == key { print $col; exit }'
+}
+
+tap_chatgpt() {
+    tap_point="$(point_in_bounds "$@")" || return 1
+    screen_is_unlocked &&
+        dumpsys -t 1 window displays 2>/dev/null | awk '
+            /Display: mDisplayId=/ { main_display = /mDisplayId=0([[:space:]]|$)/ }
+            main_display && /^[[:space:]]*mCurrentFocus=.*[[:space:]]com\.openai\.chatgpt\// { focused = 1 }
+            END { exit !focused }
+        ' &&
+        xhigh_owned || return 1
+    # point_in_bounds 只返回两个校验过的整数。
+    input -d 0 tap $tap_point
+}
+
+ensure_voice_slider_xhigh() {
+    slider_bounds="$(ui_value slider)"
+    if [ -z "$slider_bounds" ]; then
+        if [ "$(ui_value effort 3)" = "xhigh" ]; then
+            log_msg "ChatGPT 语音已在 6 极高"
+            return 0
+        fi
+        tap_chatgpt "$(ui_value effort)" || return 1
+    fi
+    if [ -z "$(ui_value selected)" ]; then
+        wait_for_chatgpt_ui 'selected' || return 1
+    fi
+
+    position=725
+    # 滑块原先就在 Pro 时，直接点第 4 格向左回退。
+    attempts=0
+    while [ "$(ui_value selected)" != "xhigh" ] && [ "$attempts" -lt 4 ]; do
+        tap_chatgpt "$(ui_value slider)" "$position" || return 1
+        attempts=$((attempts + 1))
+        wait_for_chatgpt_ui 'selected' || return 1
+        selected_level="$(ui_value selected)"
+        if [ "$selected_level" = "xhigh" ]; then
+            break
+        fi
+        [ "$selected_level" != "pro" ] || log_msg "ChatGPT 语音读到 Pro，向左回退"
+        position="$(next_xhigh_position "$selected_level" "$position")" || return 1
+    done
+
+    [ "$(ui_value selected)" = "xhigh" ] || return 1
+    close_bounds="$(ui_value close)"
+    if [ -n "$close_bounds" ]; then
+        tap_chatgpt "$close_bounds" || return 1
+    else
+        tap_chatgpt "$(ui_value slider)" above || return 1
+    fi
+    wait_for_chatgpt_ui 'dashboard' && [ "$(ui_value dashboard)" = "xhigh" ] || return 1
+    log_msg "ChatGPT 语音已切换到 6 极高"
+}
+
+ensure_chatgpt_voice_xhigh() {
+    if [ "$1" = "app_xhigh" ]; then
+        wait_for_chatgpt_ui 'effort|start|selected' || return 1
+        if [ -z "$(ui_value slider)" ] && [ -z "$(ui_value effort)" ]; then
+            tap_chatgpt "$(ui_value start)" || return 1
+            wait_for_chatgpt_ui 'effort|selected' || return 1
+        fi
+    else
+        wait_for_chatgpt_ui 'effort|selected' || return 1
+    fi
+    ensure_voice_slider_xhigh
+}
+
+run_xhigh_worker() {
+    dump_pid=""
+    umask 077
+    # 父进程用 $! 发布真实的独立 shell PID；不依赖后台子 shell 的 $$。
+    for check in 1 2 3 4 5; do
+        xhigh_owned && break
+        sleep 0.1
+    done
+    xhigh_owned || return 1
+    trap 'stop_ui_dump; if xhigh_owned && [ -f "$XHIGH_UI_FILE" ]; then : > "$XHIGH_UI_FILE"; fi' EXIT
+    trap 'exit 1' INT TERM
+
+    # 等被取代的任务退出并停止它正在跑的 dump，再复用 XML。
+    if [ -n "$2" ]; then
+        for check in 1 2 3 4 5; do
+            xhigh_is_worker "$2" || break
+            sleep 0.2
+        done
+        xhigh_is_worker "$2" && return 1
+    fi
+    xhigh_owned || return 1
+
+    if [ "$1" = "app_xhigh" ]; then
+        if ! screen_is_unlocked; then
+            log_msg "ChatGPT 全屏未确认亮屏解锁，回退 /voice 并跳过自动点按"
+            xhigh_owned && launch_voice_link
+            return
+        fi
+        xhigh_owned && am start -n com.openai.chatgpt/.MainActivity >/dev/null 2>&1 || return 1
+    else
+        launch_voice_link || return 1
+        if ! screen_is_unlocked; then
+            log_msg "ChatGPT /voice 未确认亮屏解锁，跳过自动点按"
+            return 0
+        fi
+    fi
+    if ! ensure_chatgpt_voice_xhigh "$1"; then
+        log_msg "ChatGPT 全屏未能确认 6 极高（$1），停止自动点按"
+        return 1
+    fi
+}
+
 launch_target() {
     target="$1"
+    stop_xhigh_worker
     case "$target" in
         chatgpt_session)
             ensure_assistant_role "com.openai.chatgpt"
@@ -130,11 +422,14 @@ launch_target() {
             fi
             ;;
         chatgpt_voice)
-            out="$(am start -a android.intent.action.VIEW -d "https://chatgpt.com/voice" com.openai.chatgpt 2>&1)"
-            rc=$?
-            if [ "$rc" -ne 0 ]; then
-                log_msg "拉起 ChatGPT 全屏语音失败(rc=$rc): $out"
-            fi
+            case "$VOICE_XHIGH_MODE" in
+                off) launch_voice_link ;;
+                *)
+                    nohup sh "$SCRIPT_PATH" _xhigh "$VOICE_XHIGH_MODE" "$previous_xhigh_pid" \
+                        </dev/null >/dev/null 2>&1 &
+                    printf '%s\n' "$!" > "$XHIGH_PID_FILE"
+                    ;;
+            esac
             ;;
         off|"")
             return 0
@@ -244,10 +539,12 @@ stop_daemon() {
         pid="$(cat "$PID_FILE")"
         pkill -P "$pid" 2>/dev/null || true
         kill "$pid" 2>/dev/null || true
+        stop_xhigh_worker
         sleep 0.2
         rm -f "$PID_FILE"
         echo "STOPPED (pid=$pid)"
     else
+        stop_xhigh_worker
         rm -f "$PID_FILE"
         echo "NOT_RUNNING"
     fi
@@ -272,17 +569,25 @@ show_status() {
     else
         echo "STATUS=STOPPED voice=$VOICE_TARGET power=$POWER_TARGET delay=${HANDOFF_DELAY}s"
     fi
+    echo "VOICE_XHIGH_MODE=$VOICE_XHIGH_MODE"
     echo "WAKEUP_UID=$(get_wakeup_uid)"
     echo "--- RECENT LOG ---"
     tail -n 12 "$LOG_FILE" 2>/dev/null || echo "(no logs yet)"
 }
 
+load_conf
 case "${1:-status}" in
+    _xhigh)  run_xhigh_worker "$2" "${3:-}" ;;
     _daemon) run_daemon ;;
     start)   start_daemon ;;
     stop)    stop_daemon ;;
     restart) start_daemon ;;
     status)  show_status ;;
+    test-xhigh)
+        log_msg "手动测试 ChatGPT 全屏思考强度 ($VOICE_XHIGH_MODE)"
+        trigger_handoff "manual_xhigh_test" "chatgpt_voice"
+        echo "TEST_DONE (target=chatgpt_voice mode=$VOICE_XHIGH_MODE)"
+        ;;
     test)
         test_target="${2:-$VOICE_TARGET}"
         [ "$test_target" = "voice" ] && test_target="$VOICE_TARGET"
@@ -312,6 +617,14 @@ case "${1:-status}" in
         save_conf
         echo "CONFIG_SAVED: voice=$VOICE_TARGET power=$POWER_TARGET delay=$HANDOFF_DELAY"
         ;;
+    set-xhigh)
+        case "${2:-}" in
+            app_xhigh|voice_xhigh|off) VOICE_XHIGH_MODE="$2" ;;
+            *) echo "用法: sh $SCRIPT_PATH set-xhigh <app_xhigh|voice_xhigh|off>" >&2; exit 2 ;;
+        esac
+        save_conf || exit 1
+        echo "CONFIG_SAVED: VOICE_XHIGH_MODE=$VOICE_XHIGH_MODE"
+        ;;
     # 保留旧命令兼容
     set-mode)
         VOICE_TARGET="${2:-chatgpt_session}"
@@ -330,6 +643,6 @@ case "${1:-status}" in
         echo "CONFIG_SAVED: voice=$VOICE_TARGET power=$POWER_TARGET delay=$HANDOFF_DELAY"
         ;;
     *)
-        echo "用法: sh $SCRIPT_PATH {start|stop|restart|status|test [voice|power|target]|set-voice <target>|set-power-target <target>|set-delay <sec>}"
+        echo "用法: sh $SCRIPT_PATH {start|stop|restart|status|test [voice|power|target]|test-xhigh|set-xhigh <app_xhigh|voice_xhigh|off>|set-voice <target>|set-power-target <target>|set-delay <sec>}"
         ;;
 esac

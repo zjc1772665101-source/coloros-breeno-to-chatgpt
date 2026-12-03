@@ -11,7 +11,7 @@
 - **真正免 Root**：仅使用标准 ADB / Shizuku（`shell uid 2000`），不修改任何系统分区，随时一键停止、100% 还原原厂小布。
 - **息屏锁屏直接开麦（无需解锁）**：绕开普通 Activity 无法穿透锁屏的限制，直接触发 Android 系统原生 `VoiceInteractionSession` 锁屏浮层。
 - **零额外麦克风耗电**：不申请 `RECORD_AUDIO`，平时由手机原厂低功耗 DSP 听唤醒词；后台仅以阻塞方式过滤 5 个精准 `logcat` tag，空闲 CPU 占用几乎为 `0%`。
-- **100% 源码透明、零联网**：核心仅 1 个 ~200 行纯 POSIX Shell 脚本（[breeno2chatgpt.sh](breeno2chatgpt.sh)）+ 1 个 ~90 行手机端控制脚本（[controller/ChatGPT语音唤醒控制器.js](controller/ChatGPT语音唤醒控制器.js)），逐行可见、无任何网络请求。
+- **100% 源码透明、零联网**：守护脚本（[breeno2chatgpt.sh](breeno2chatgpt.sh)）和手机端控制面板（[controller/ChatGPT语音唤醒控制器.js](controller/ChatGPT语音唤醒控制器.js)）均在本地运行，脚本本身不发送网络请求。
 - **双入口独立路由（语音 + 电源键可分别绑定不同 AI）**：
   - 例如：**喊“你好小布 / 小布小布” → ChatGPT 原生锁屏浮层**，**长按电源键 0.5 秒 → Gemini 原生锁屏浮层**（任一入口均可随时改绑 ChatGPT / Gemini / ChatGPT 全屏 / 保留原厂小布，跨 AI 时自动热切系统默认数字助理）；
   - 不影响「电源键 + 音量上」正常关机/重启，手动点击桌面「小布助手」图标完全不拦截。
@@ -136,8 +136,9 @@ adb shell "chmod 755 /data/local/tmp/breeno2chatgpt.sh && sh /data/local/tmp/bre
 看到类似如下输出即表示部署成功，此时**可以拔掉数据线**：
 
 ```text
-STARTED (pid=16076, mode=chatgpt_session)
-STATUS=RUNNING pid=16076 mode=chatgpt_session delay=0.25s power=1
+STARTED (pid=16076, voice=chatgpt_session, power=gemini_session)
+STATUS=RUNNING pid=16076 voice=chatgpt_session power=gemini_session delay=0.25s
+VOICE_XHIGH_MODE=app_xhigh
 WAKEUP_UID=10075
 ```
 
@@ -151,7 +152,20 @@ WAKEUP_UID=10075
    - **自定义壁纸与实时光学折射**：点右上角 **「背景」** 可从手机相册选图，支持 **清晰 / 轻柔焦 / 深柔焦** 切换，玻璃卡片实时对背后壁纸进行 Snell 边缘折射、微量色散、体散射与水面焦散渲染（滚动同步跟随）；同时支持 **深色 / 浅色** 纯净单色模式一键切换；
    - **主状态大卡**：实时显示运行状态、PID 与双入口路由摘要，支持一键启停与重启；
    - **语音唤醒 & 长按电源键 2×2 独立路由**：分别一键绑定 `ChatGPT 浮层` / `Gemini 浮层` / `ChatGPT 全屏` / `原厂小布`，带各自独立「测试」按钮；
+   - **ChatGPT 全屏 · 思考强度（xhigh）**：任选「首轮极高」「秒开再切」或「原样 /voice」，供两个入口的 `ChatGPT 全屏` 路由共用；
    - **体验微调 & 运行日志**：原生滑块调节麦克风交接延迟（`0.10s ~ 0.60s`），一屏查看并复制实时日志。
+
+#### ChatGPT 全屏自动选择 `6 极高（xhigh）`
+
+在 ChatGPT `1.2026.328` 的原生语音浮层中，系统入口使用默认的 `即时（Instant）` 语音档位，浮层没有强度滑块。直接打开官方 `/voice` 时由 ChatGPT 决定初始档位，通常是 `即时`。亮屏解锁后，全屏语音可以用以下两种方式选择 `6 极高`。
+
+| 控制面板选项 | 启动和选择档位的方式 |
+|---|---|
+| **首轮极高**（`app_xhigh`，默认） | 打开 ChatGPT 主界面，从应用内的语音按钮进入对话。若主聊天页已选 `6 极高`，语音会沿用该档位，否则进入语音后自动调整。 |
+| **秒开再切**（`voice_xhigh`） | 先打开官方 `/voice`，语音就绪后在后台确认或调整档位。 |
+| **原样 /voice**（`off`） | 直接打开官方 `/voice`，由应用决定档位。 |
+
+自动调整以语音强度按钮或滑块上方的档位文字为准，只有确认 `6 极高` 才收起滑块。等待日志显示「已在」或「已切换到 6 极高」后即可用该强度开始对话。锁屏、息屏或无法确认已解锁时，两种自动路线都只打开 `/voice`。需要免解锁直接开麦时，请将该入口设为 `ChatGPT 浮层`。
 
 ---
 
@@ -188,7 +202,13 @@ sh /data/local/tmp/breeno2chatgpt.sh test power                  # 测试长按�
 sh /data/local/tmp/breeno2chatgpt.sh set-voice chatgpt_session   # 设置语音唤醒目标 (chatgpt_session|gemini_session|chatgpt_voice|off)
 sh /data/local/tmp/breeno2chatgpt.sh set-power-target gemini_session  # 设置长按电源键目标
 sh /data/local/tmp/breeno2chatgpt.sh set-delay 0.25              # 调整麦克风交接延迟（秒）
+sh /data/local/tmp/breeno2chatgpt.sh set-xhigh app_xhigh          # 首轮极高（默认）
+sh /data/local/tmp/breeno2chatgpt.sh set-xhigh voice_xhigh        # 秒开再切
+sh /data/local/tmp/breeno2chatgpt.sh set-xhigh off                # 原样 /voice
+sh /data/local/tmp/breeno2chatgpt.sh test-xhigh                   # 按当前设置触发全屏语音
 ```
+
+`set-xhigh` 在守护停止时也能保存，下一次唤醒即可生效。`status` 显示 `VOICE_XHIGH_MODE` 和最近日志。`test-xhigh` 返回后，自动调整可能仍在后台运行。
 
 ---
 
