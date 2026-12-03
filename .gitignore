@@ -1,0 +1,6 @@
+platform-tools/
+platform-tools-dl/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
