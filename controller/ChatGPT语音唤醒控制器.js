@@ -179,29 +179,28 @@ const AGSL_TRUE_LIQUID_GLASS = [
     "    float3 refrCol = mix(baseSample, float3(rCh, baseSample.g, bCh), clamp(pow(edgeT, 2.0) * 0.45, 0.0, 0.45));",
 
     "    if (uDark > 0.5) {",
-    "      float dim = uKind > 1.5 ? 0.66 : (uKind > 0.5 ? 0.74 : 0.82);",
-    "      float selLift = uKind > 1.5 ? 0.12 : 0.0;",
-    "      outCol = refrCol * dim + float3(0.07, 0.09, 0.13) * (0.12 + 0.08 * uKind)",
-    "             + float3(0.92, 0.96, 1.0) * (sweep * 0.06 + sss * 0.05 + caust * 0.065 + selLift);",
-    "      outAlpha = 0.92;",
+    "      float dim = uKind > 1.5 ? 0.88 : (uKind > 0.5 ? 0.84 : 0.90);",
+    "      float selLift = uKind > 1.5 ? 0.075 : 0.0;",
+    "      outCol = refrCol * dim + float3(0.94, 0.97, 1.0) * (sweep * 0.045 + sss * 0.035 + caust * 0.055 + selLift);",
+    "      outAlpha = uKind > 1.5 ? 0.84 : (uKind > 0.5 ? 0.72 : 0.52);",
     "    } else {",
-    "      float lift = uKind > 1.5 ? 0.42 : (uKind > 0.5 ? 0.22 : 0.11);",
-    "      outCol = mix(refrCol, float3(0.99, 0.995, 1.0), lift)",
-    "             + float3(1.0) * (sweep * 0.075 + sss * 0.055 + caust * 0.08);",
-    "      outAlpha = 0.92;",
+    "      float lift = uKind > 1.5 ? 0.20 : (uKind > 0.5 ? 0.10 : 0.04);",
+    "      outCol = mix(refrCol, float3(0.995, 0.998, 1.0), lift)",
+    "             + float3(1.0) * (sweep * 0.055 + sss * 0.035 + caust * 0.065);",
+    "      outAlpha = uKind > 1.5 ? 0.84 : (uKind > 0.5 ? 0.72 : 0.52);",
     "    }",
     "  } else {",
-    // ===== 模式 B：纯净单色空间上的超薄扁平高通透玻璃 =====
+    // ===== 模式 B：纯净单色空间上的超高通透薄玻璃（彻底去灰） =====
     "    if (uDark > 0.5) {",
-    "      float3 tint = float3(0.88, 0.92, 0.98);",
-    "      float baseA = uKind > 2.5 ? 0.20 : (uKind > 1.5 ? 0.16 : (uKind > 0.5 ? 0.072 : 0.036));",
-    "      outCol = tint * (0.28 + 0.22 * sweep + 0.18 * sss) + float3(0.95, 0.98, 1.0) * (caust * 0.14);",
-    "      outAlpha = baseA + sweep * 0.035 + sss * 0.025 + caust * 0.038;",
+    "      float3 tint = float3(0.92, 0.95, 1.0);",
+    "      float baseA = uKind > 2.5 ? 0.13 : (uKind > 1.5 ? 0.095 : (uKind > 0.5 ? 0.042 : 0.020));",
+    "      outCol = tint * (0.42 + 0.26 * sweep + 0.18 * sss) + float3(0.98, 0.99, 1.0) * (caust * 0.14);",
+    "      outAlpha = baseA + sweep * 0.025 + sss * 0.018 + caust * 0.030;",
     "    } else {",
-    "      float3 tint = float3(0.99, 0.995, 1.0);",
-    "      float baseA = uKind > 2.5 ? 0.56 : (uKind > 1.5 ? 0.48 : (uKind > 0.5 ? 0.22 : 0.10));",
-    "      outCol = tint * (0.94 + 0.06 * sweep) + float3(1.0) * (caust * 0.14 + sss * 0.06);",
-    "      outAlpha = baseA + sweep * 0.045 + sss * 0.035 + caust * 0.055;",
+    "      float3 tint = float3(0.995, 0.998, 1.0);",
+    "      float baseA = uKind > 2.5 ? 0.34 : (uKind > 1.5 ? 0.28 : (uKind > 0.5 ? 0.14 : 0.055));",
+    "      outCol = tint * (0.96 + 0.04 * sweep) + float3(1.0) * (caust * 0.14 + sss * 0.05);",
+    "      outAlpha = baseA + sweep * 0.035 + sss * 0.025 + caust * 0.045;",
     "    }",
     "  }",
 
@@ -686,7 +685,7 @@ function applyBgBlurAndScrim() {
             }
         }
     } catch (e) {}
-    const scrimHex = isDarkTheme ? "#28080B12" : "#1CEFF3F8";
+    const scrimHex = isDarkTheme ? "#1406080E" : "#0CFFFFFF";
     ui.bg_scrim.setBackgroundColor(LGColor.parseColor(scrimHex));
 }
 
