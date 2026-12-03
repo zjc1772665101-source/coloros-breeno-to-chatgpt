@@ -12,10 +12,9 @@
 - **息屏锁屏直接开麦（无需解锁）**：绕开普通 Activity 无法穿透锁屏的限制，直接触发 Android 系统原生 `VoiceInteractionSession` 锁屏浮层。
 - **零额外麦克风耗电**：不申请 `RECORD_AUDIO`，平时由手机原厂低功耗 DSP 听唤醒词；后台仅以阻塞方式过滤 5 个精准 `logcat` tag，空闲 CPU 占用几乎为 `0%`。
 - **100% 源码透明、零联网**：核心仅 1 个 ~200 行纯 POSIX Shell 脚本（[breeno2chatgpt.sh](breeno2chatgpt.sh)）+ 1 个 ~90 行手机端控制脚本（[controller/ChatGPT语音唤醒控制器.js](controller/ChatGPT语音唤醒控制器.js)），逐行可见、无任何网络请求。
-- **语音 + 电源键双唤醒，不误伤手动使用**：
-  - 喊“你好小布 / 小布小布” → 秒切 ChatGPT 语音；
-  - 长按电源键 0.5 秒 → 秒切 ChatGPT 语音（可单独开关，不影响「电源键 + 音量上」正常关机/重启）；
-  - 手动点击桌面「小布助手」图标 → 完全不拦截。
+- **双入口独立路由（语音 + 电源键可分别绑定不同 AI）**：
+  - 例如：**喊“你好小布 / 小布小布” → ChatGPT 原生锁屏浮层**，**长按电源键 0.5 秒 → Gemini 原生锁屏浮层**（任一入口均可随时改绑 ChatGPT / Gemini / ChatGPT 全屏 / 保留原厂小布，跨 AI 时自动热切系统默认数字助理）；
+  - 不影响「电源键 + 音量上」正常关机/重启，手动点击桌面「小布助手」图标完全不拦截。
 - **手机端一键脱离电脑管理**：首次部署后拔线即可常驻运行；搭配 `Shizuku` + `AutoJs6` 桌面快捷方式，随时一键启停、查看实时状态/日志、切换 ChatGPT/Gemini、调整交接延迟，手机重启后 5 秒即可脱离电脑恢复。
 
 ---
@@ -148,11 +147,11 @@ WAKEUP_UID=10075
 
 1. 在手机上打开 **AutoJs6**，首页默认目录（`/sdcard/脚本`）下拉刷新，即可看到 `ChatGPT语音唤醒控制器.js`（同时在 `/sdcard/Download/` 也保留了一份备份）。
 2. **强烈建议**：在 AutoJs6 中点该脚本右侧菜单 `⋮`（或长按）→ **创建快捷方式**，把它放到手机桌面。
-3. 以后点击桌面图标即可打开 **原生卡片式控制中心界面**：
-   - **主状态大卡**：实时显示运行状态胶囊（`运行中 / 已停止`）、PID、当前系统默认数字助理，带大号 **启动/停止**、**重启守护** 和 **测试唤醒** 按钮（停止后立刻 100% 恢复原厂小布，零残留）；
-   - **目标 AI 单选卡**：支持在 `ChatGPT 原生锁屏浮层`、`Gemini 原生锁屏浮层`、`ChatGPT 全屏语音通话 (/voice)` 间一键热切，并自动同步系统默认数字助理；
-   - **触发与微调卡**：原生 `Switch` 一键开/关长按电源键唤醒，原生滑动条（`0.10s ~ 0.60s`）实时调节麦克风交接延迟；
-   - **暗色终端日志卡**：一屏查看最近唤醒命中日志，支持一键刷新与复制。
+3. 以后点击桌面图标即可打开 **Liquid Glass 超大圆角液态玻璃控制中心**：
+   - **主状态大卡**：实时显示运行状态胶囊、PID 及当前双入口路由摘要（如 `🎙 ChatGPT 浮层 · 🔘 Gemini 浮层`），支持一键启停与重启；
+   - **🎙 语音唤醒目标（2×2 液态玻璃卡）**：独立选择喊“你好小布”唤起 `ChatGPT 浮层` / `Gemini 浮层` / `ChatGPT 全屏` / `原厂小布`，带独立「测试语音目标」按钮；
+   - **🔘 长按电源键目标（2×2 液态玻璃卡）**：独立选择长按电源键 0.5 秒唤起 `ChatGPT 浮层` / `Gemini 浮层` / `ChatGPT 全屏` / `原厂小布`，带独立「测试电源键目标」按钮；
+   - **⏱ 体验微调 & 黑曜石日志卡**：原生滑动条（`0.10s ~ 0.60s`）调节麦克风交接延迟，一屏查看并复制实时运行日志。
 
 ---
 
@@ -180,15 +179,15 @@ adb shell "sh /data/local/tmp/breeno2chatgpt.sh stop && rm -f /data/local/tmp/br
 ## 命令行参考（ADB / Shizuku 终端）
 
 ```bash
-sh /data/local/tmp/breeno2chatgpt.sh start                  # 启动后台守护
-sh /data/local/tmp/breeno2chatgpt.sh stop                   # 停止守护（恢复原厂小布）
-sh /data/local/tmp/breeno2chatgpt.sh restart                # 重启守护
-sh /data/local/tmp/breeno2chatgpt.sh status                 # 查看状态、UID 与最近日志
-sh /data/local/tmp/breeno2chatgpt.sh test                   # 立即模拟触发一次转发
-sh /data/local/tmp/breeno2chatgpt.sh set-mode chatgpt_session 0.25  # 切至 ChatGPT 原生锁屏浮层（自动同步默认助理）
-sh /data/local/tmp/breeno2chatgpt.sh set-mode gemini_session        # 切至 Gemini 原生锁屏浮层（自动同步默认助理）
-sh /data/local/tmp/breeno2chatgpt.sh set-mode chatgpt_voice         # 切至 ChatGPT /voice 全屏通话
-sh /data/local/tmp/breeno2chatgpt.sh set-power 0                    # 关闭长按电源键拦截（1=开启）
+sh /data/local/tmp/breeno2chatgpt.sh start                       # 启动后台守护
+sh /data/local/tmp/breeno2chatgpt.sh stop                        # 停止守护（恢复原厂小布）
+sh /data/local/tmp/breeno2chatgpt.sh restart                     # 重启守护
+sh /data/local/tmp/breeno2chatgpt.sh status                      # 查看状态、UID 与最近日志
+sh /data/local/tmp/breeno2chatgpt.sh test voice                  # 测试语音唤醒目标
+sh /data/local/tmp/breeno2chatgpt.sh test power                  # 测试长按电源键目标
+sh /data/local/tmp/breeno2chatgpt.sh set-voice chatgpt_session   # 设置语音唤醒目标 (chatgpt_session|gemini_session|chatgpt_voice|off)
+sh /data/local/tmp/breeno2chatgpt.sh set-power-target gemini_session  # 设置长按电源键目标
+sh /data/local/tmp/breeno2chatgpt.sh set-delay 0.25              # 调整麦克风交接延迟（秒）
 ```
 
 ---

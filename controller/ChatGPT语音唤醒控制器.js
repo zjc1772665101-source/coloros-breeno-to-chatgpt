@@ -1,10 +1,10 @@
 "ui";
 
 // ============================================================================
-// ChatGPT / Gemini 语音唤醒控制中心 — Liquid Glass (超大圆角液态玻璃版)
-// 适用：ColorOS (OPPO / 一加 / 真我) 免 Root 语音唤醒 & 电源键转发守护
-// 依赖：Shizuku 已运行并已授权给 AutoJs6；核心脚本位于 /data/local/tmp/breeno2chatgpt.sh
-// 特性：纯 Android 原生绘制（RenderEffect 硬件模糊 + 镜面高光玻璃层），零外部图片、秒开
+// ChatGPT / Gemini 语音唤醒控制中心 — Liquid Glass 双入口独立路由版
+// 适用：ColorOS (OPPO / 一加 / 真我) 免 Root 语音唤醒 & 电源键独立映射
+// 功能：语音唤醒（你好小布）与长按电源键可分别绑定 ChatGPT / Gemini / 原厂小布
+// 依赖：Shizuku 已运行并授权给 AutoJs6；核心脚本位于 /data/local/tmp/breeno2chatgpt.sh
 // ============================================================================
 
 const LG_SCRIPT = "/data/local/tmp/breeno2chatgpt.sh";
@@ -39,30 +39,22 @@ function toDrawableArray(list) {
     return arr;
 }
 
-// 沉浸式透明/浅色状态栏
+// 沉浸式浅色状态栏
 ui.statusBarColor("#E8F0FC");
 try {
     const decor = activity.getWindow().getDecorView();
     decor.setSystemUiVisibility(decor.getSystemUiVisibility() | LGView.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
 } catch (e) {}
 
-// ---------- 液态玻璃原生绘制工具 ----------
-
-// 生成带「半透明玻璃本体 + 亮白边缘描边 + 顶部液态镜面反光」的双层 Drawable
+// ---------- 液态玻璃绘制工具 ----------
 function makeLiquidGlass(radiusDp, bodyColors, strokeColor, strokeDp, glossTopHex) {
     const r = dp(radiusDp);
-
-    // 底层：斜向半透明玻璃本体 + 亮白折射描边
-    const body = new LGGradient(
-        LGGradient.Orientation.TL_BR,
-        toIntColors(bodyColors)
-    );
+    const body = new LGGradient(LGGradient.Orientation.TL_BR, toIntColors(bodyColors));
     body.setCornerRadius(r);
     if (strokeColor && strokeDp > 0) {
         body.setStroke(Math.max(1, dp(strokeDp)), LGColor.parseColor(strokeColor));
     }
 
-    // 顶层：液态顶部镜面高光（模拟曲面玻璃光线折射）
     const gloss = new LGGradient(
         LGGradient.Orientation.TOP_BOTTOM,
         toIntColors([glossTopHex || "#66FFFFFF", "#18FFFFFF", "#00FFFFFF"])
@@ -75,7 +67,6 @@ function makeLiquidGlass(radiusDp, bodyColors, strokeColor, strokeDp, glossTopHe
     return layer;
 }
 
-// 极光弥散光球 Drawable
 function makeAuroraBlob(centerHex, edgeHex) {
     const d = new LGGradient();
     d.setGradientType(LGGradient.RADIAL_GRADIENT);
@@ -84,17 +75,16 @@ function makeAuroraBlob(centerHex, edgeHex) {
     return d;
 }
 
-// 液态水滴按压回弹微动效
 function attachSpringTouch(view) {
     view.setOnTouchListener(new android.view.View.OnTouchListener({
         onTouch: function (v, event) {
             const act = event.getAction();
             if (act === LGMotionEvent.ACTION_DOWN) {
-                v.animate().scaleX(0.972).scaleY(0.972).setDuration(85).start();
+                v.animate().scaleX(0.97).scaleY(0.97).setDuration(80).start();
             } else if (act === LGMotionEvent.ACTION_UP || act === LGMotionEvent.ACTION_CANCEL) {
                 v.animate().scaleX(1.0).scaleY(1.0).setDuration(140).start();
             }
-            return false; // 不吞掉 click 事件
+            return false;
         }
     }));
 }
@@ -102,7 +92,7 @@ function attachSpringTouch(view) {
 // ---------- 页面布局 ----------
 ui.layout(
     <frame id="root_frame" w="*" h="*" bg="#E8F0FC">
-        {/* 背景层：极光弥散流动幕墙（Android 12+ 启用 RenderEffect 硬件高斯模糊） */}
+        {/* 背景极光弥散层 */}
         <frame id="aurora_layer" w="*" h="*">
             <view id="blob_blue" w="360dp" h="360dp" layout_gravity="top|left" marginLeft="-90dp" marginTop="-80dp" />
             <view id="blob_mint" w="340dp" h="340dp" layout_gravity="top|right" marginRight="-100dp" marginTop="90dp" />
@@ -116,7 +106,7 @@ ui.layout(
             <horizontal padding="22dp 18dp 18dp 10dp" gravity="center_vertical">
                 <vertical layout_weight="1">
                     <text text="语音助理" textSize="26sp" textStyle="bold" textColor="#0B1324" />
-                    <text text="ColorOS 免 Root · Liquid Glass 控制中心" textSize="12sp" textColor="#475569" marginTop="2dp" />
+                    <text text="ColorOS 免 Root · 双入口独立路由" textSize="12sp" textColor="#475569" marginTop="2dp" />
                 </vertical>
                 <frame id="btn_refresh" clickable="true">
                     <text text="↻ 刷新" textSize="13sp" textStyle="bold" textColor="#1E293B" padding="16dp 9dp" />
@@ -126,102 +116,108 @@ ui.layout(
             <scroll w="*" layout_weight="1" overScrollMode="never">
                 <vertical padding="16dp 6dp 16dp 34dp">
 
-                    {/* 卡片 1：主状态液态玻璃大卡 (30dp 超大圆角) */}
+                    {/* 卡片 1：主状态液态玻璃大卡 */}
                     <vertical id="card_hero" w="*" padding="20dp" marginTop="4dp">
                         <horizontal gravity="center_vertical">
                             <frame id="status_pill">
-                                <text id="status_pill_text" text="● 正在读取..." textSize="12sp" textStyle="bold" textColor="#475569" padding="12dp 5dp" />
+                                <text id="status_pill_text" text="● 读取中..." textSize="12sp" textStyle="bold" textColor="#475569" padding="12dp 5dp" />
                             </frame>
                             <text id="status_meta" text="" textSize="11sp" textColor="#64748B" layout_weight="1" gravity="end" />
                         </horizontal>
 
-                        <text id="status_headline" text="检测 Shizuku 与守护中" textSize="19sp" textStyle="bold" textColor="#0B1324" marginTop="14dp" />
-                        <text id="status_subline" text="默认数字助理：读取中..." textSize="12sp" textColor="#475569" marginTop="5dp" />
+                        <text id="status_headline" text="检测 Shizuku 与守护中" textSize="18sp" textStyle="bold" textColor="#0B1324" marginTop="14dp" />
+                        <text id="status_subline" text="正在同步当前路由..." textSize="12sp" textColor="#475569" marginTop="5dp" />
 
-                        {/* 超大胶囊主按钮 (999dp 全圆角) */}
                         <frame id="btn_toggle" w="*" marginTop="18dp" clickable="true">
                             <text id="btn_toggle_text" text="启动语音唤醒转发" textSize="15sp" textStyle="bold" textColor="#FFFFFF" gravity="center" padding="0dp 14dp" />
                         </frame>
 
-                        {/* 辅助液态胶囊按钮行 */}
                         <horizontal w="*" marginTop="10dp">
-                            <frame id="btn_restart" layout_weight="1" marginRight="6dp" clickable="true">
-                                <text text="重启守护" textSize="13sp" textStyle="bold" textColor="#1E293B" gravity="center" padding="0dp 11dp" />
-                            </frame>
-                            <frame id="btn_test" layout_weight="1" marginLeft="6dp" clickable="true">
-                                <text text="测试唤醒当前 AI" textSize="13sp" textStyle="bold" textColor="#1D4ED8" gravity="center" padding="0dp 11dp" />
+                            <frame id="btn_restart" layout_weight="1" clickable="true">
+                                <text text="重启后台守护" textSize="13sp" textStyle="bold" textColor="#1E293B" gravity="center" padding="0dp 11dp" />
                             </frame>
                         </horizontal>
                     </vertical>
 
-                    {/* 卡片 2：目标 AI 液态玻璃选择卡 */}
-                    <text text="目标 AI 助理（点击自动热切默认助理）" textSize="12sp" textStyle="bold" textColor="#475569" margin="10dp 20dp 0dp 8dp" />
-                    <vertical id="card_models" w="*" padding="12dp">
-                        {/* 选项 A：ChatGPT 原生锁屏浮层 */}
-                        <horizontal id="opt_chatgpt_session" w="*" padding="16dp 14dp" gravity="center_vertical" clickable="true">
-                            <vertical layout_weight="1">
-                                <text id="opt_chatgpt_session_title" text="ChatGPT 原生锁屏浮层" textSize="15sp" textStyle="bold" textColor="#0B1324" />
-                                <text text="推荐 · 息屏锁屏免解锁直接开麦对话" textSize="12sp" textColor="#475569" marginTop="2dp" />
+                    {/* 卡片 2：语音唤醒独立目标（2x2 液态玻璃网格） */}
+                    <horizontal margin="10dp 20dp 6dp 8dp" gravity="center_vertical">
+                        <text text="🎙 喊“你好小布”唤起" textSize="13sp" textStyle="bold" textColor="#334155" layout_weight="1" />
+                        <frame id="btn_test_voice" clickable="true">
+                            <text text="测试语音目标" textSize="11sp" textStyle="bold" textColor="#1D4ED8" padding="11dp 4dp" />
+                        </frame>
+                    </horizontal>
+                    <vertical id="card_voice" w="*" padding="12dp">
+                        <horizontal w="*">
+                            <vertical id="v_chatgpt_session" layout_weight="1" marginRight="5dp" padding="14dp 13dp" clickable="true">
+                                <text id="v_chatgpt_session_t" text="ChatGPT 浮层" textSize="14sp" textStyle="bold" textColor="#0B1324" />
+                                <text text="锁屏免解锁开麦" textSize="11sp" textColor="#64748B" marginTop="2dp" />
                             </vertical>
-                            <frame id="opt_chatgpt_session_badge">
-                                <text id="opt_chatgpt_session_check" text="" textSize="13sp" textStyle="bold" textColor="#FFFFFF" padding="8dp 3dp" />
-                            </frame>
+                            <vertical id="v_gemini_session" layout_weight="1" marginLeft="5dp" padding="14dp 13dp" clickable="true">
+                                <text id="v_gemini_session_t" text="Gemini 浮层" textSize="14sp" textStyle="bold" textColor="#0B1324" />
+                                <text text="锁屏免解锁开麦" textSize="11sp" textColor="#64748B" marginTop="2dp" />
+                            </vertical>
                         </horizontal>
-
-                        {/* 选项 B：Gemini 原生锁屏浮层 */}
-                        <horizontal id="opt_gemini_session" w="*" padding="16dp 14dp" marginTop="8dp" gravity="center_vertical" clickable="true">
-                            <vertical layout_weight="1">
-                                <text id="opt_gemini_session_title" text="Gemini 原生锁屏浮层" textSize="15sp" textStyle="bold" textColor="#0B1324" />
-                                <text text="Google 生态 · 息屏锁屏免解锁直接开麦" textSize="12sp" textColor="#475569" marginTop="2dp" />
+                        <horizontal w="*" marginTop="9dp">
+                            <vertical id="v_chatgpt_voice" layout_weight="1" marginRight="5dp" padding="14dp 13dp" clickable="true">
+                                <text id="v_chatgpt_voice_t" text="ChatGPT 全屏" textSize="14sp" textStyle="bold" textColor="#0B1324" />
+                                <text text="/voice 全屏通话" textSize="11sp" textColor="#64748B" marginTop="2dp" />
                             </vertical>
-                            <frame id="opt_gemini_session_badge">
-                                <text id="opt_gemini_session_check" text="" textSize="13sp" textStyle="bold" textColor="#FFFFFF" padding="8dp 3dp" />
-                            </frame>
-                        </horizontal>
-
-                        {/* 选项 C：ChatGPT 全屏通话 */}
-                        <horizontal id="opt_chatgpt_voice" w="*" padding="16dp 14dp" marginTop="8dp" gravity="center_vertical" clickable="true">
-                            <vertical layout_weight="1">
-                                <text id="opt_chatgpt_voice_title" text="ChatGPT 全屏语音通话" textSize="15sp" textStyle="bold" textColor="#0B1324" />
-                                <text text="直达官方 /voice 全屏页（锁屏下需解锁）" textSize="12sp" textColor="#475569" marginTop="2dp" />
+                            <vertical id="v_off" layout_weight="1" marginLeft="5dp" padding="14dp 13dp" clickable="true">
+                                <text id="v_off_t" text="原厂小布" textSize="14sp" textStyle="bold" textColor="#0B1324" />
+                                <text text="不拦截语音唤醒" textSize="11sp" textColor="#64748B" marginTop="2dp" />
                             </vertical>
-                            <frame id="opt_chatgpt_voice_badge">
-                                <text id="opt_chatgpt_voice_check" text="" textSize="13sp" textStyle="bold" textColor="#FFFFFF" padding="8dp 3dp" />
-                            </frame>
                         </horizontal>
                     </vertical>
 
-                    {/* 卡片 3：触发方式与微调玻璃卡 */}
-                    <text text="触发与体验微调" textSize="12sp" textStyle="bold" textColor="#475569" margin="10dp 20dp 0dp 8dp" />
+                    {/* 卡片 3：长按电源键独立目标（2x2 液态玻璃网格） */}
+                    <horizontal margin="10dp 20dp 6dp 8dp" gravity="center_vertical">
+                        <text text="🔘 长按电源键 0.5 秒唤起" textSize="13sp" textStyle="bold" textColor="#334155" layout_weight="1" />
+                        <frame id="btn_test_power" clickable="true">
+                            <text text="测试电源键目标" textSize="11sp" textStyle="bold" textColor="#1D4ED8" padding="11dp 4dp" />
+                        </frame>
+                    </horizontal>
+                    <vertical id="card_power" w="*" padding="12dp">
+                        <horizontal w="*">
+                            <vertical id="p_chatgpt_session" layout_weight="1" marginRight="5dp" padding="14dp 13dp" clickable="true">
+                                <text id="p_chatgpt_session_t" text="ChatGPT 浮层" textSize="14sp" textStyle="bold" textColor="#0B1324" />
+                                <text text="锁屏免解锁开麦" textSize="11sp" textColor="#64748B" marginTop="2dp" />
+                            </vertical>
+                            <vertical id="p_gemini_session" layout_weight="1" marginLeft="5dp" padding="14dp 13dp" clickable="true">
+                                <text id="p_gemini_session_t" text="Gemini 浮层" textSize="14sp" textStyle="bold" textColor="#0B1324" />
+                                <text text="锁屏免解锁开麦" textSize="11sp" textColor="#64748B" marginTop="2dp" />
+                            </vertical>
+                        </horizontal>
+                        <horizontal w="*" marginTop="9dp">
+                            <vertical id="p_chatgpt_voice" layout_weight="1" marginRight="5dp" padding="14dp 13dp" clickable="true">
+                                <text id="p_chatgpt_voice_t" text="ChatGPT 全屏" textSize="14sp" textStyle="bold" textColor="#0B1324" />
+                                <text text="/voice 全屏通话" textSize="11sp" textColor="#64748B" marginTop="2dp" />
+                            </vertical>
+                            <vertical id="p_off" layout_weight="1" marginLeft="5dp" padding="14dp 13dp" clickable="true">
+                                <text id="p_off_t" text="原厂小布" textSize="14sp" textStyle="bold" textColor="#0B1324" />
+                                <text text="不拦截电源键" textSize="11sp" textColor="#64748B" marginTop="2dp" />
+                            </vertical>
+                        </horizontal>
+                    </vertical>
+
+                    {/* 卡片 4：麦克风交接延迟微调 */}
+                    <text text="⏱ 体验微调" textSize="13sp" textStyle="bold" textColor="#334155" margin="10dp 20dp 0dp 8dp" />
                     <vertical id="card_tuning" w="*" padding="20dp">
                         <horizontal gravity="center_vertical">
-                            <vertical layout_weight="1" marginRight="12dp">
-                                <text text="长按电源键 0.5 秒唤醒" textSize="15sp" textStyle="bold" textColor="#0B1324" />
-                                <text text="实时热生效，不影响「电源键 + 音量上」关机" textSize="12sp" textColor="#475569" marginTop="2dp" />
-                            </vertical>
-                            <switch id="sw_power" checked="false" />
+                            <text text="麦克风交接延迟" textSize="15sp" textStyle="bold" textColor="#0B1324" layout_weight="1" />
+                            <frame id="delay_pill">
+                                <text id="delay_val_text" text="0.25s" textSize="13sp" textStyle="bold" textColor="#1D4ED8" padding="10dp 4dp" />
+                            </frame>
                         </horizontal>
-
-                        <view w="*" h="1dp" bg="#38FFFFFF" margin="0dp 16dp" />
-
-                        <vertical>
-                            <horizontal gravity="center_vertical">
-                                <text text="麦克风交接延迟" textSize="15sp" textStyle="bold" textColor="#0B1324" layout_weight="1" />
-                                <frame id="delay_pill">
-                                    <text id="delay_val_text" text="0.25s" textSize="13sp" textStyle="bold" textColor="#1D4ED8" padding="10dp 4dp" />
-                                </frame>
-                            </horizontal>
-                            <text text="掐断小布后等待多久拉起 AI。若偶发未收音，向右调至 0.35s" textSize="11sp" textColor="#64748B" marginTop="4dp" />
-                            <seekbar id="sb_delay" max="10" progress="3" marginTop="12dp" />
-                            <horizontal w="*" marginTop="2dp">
-                                <text text="0.10s 更快" textSize="10sp" textColor="#64748B" layout_weight="1" />
-                                <text text="0.25s 推荐" textSize="10sp" textColor="#334155" layout_weight="1" gravity="center" />
-                                <text text="0.60s 更稳" textSize="10sp" textColor="#64748B" layout_weight="1" gravity="end" />
-                            </horizontal>
-                        </vertical>
+                        <text text="掐断小布后等待多久拉起 AI。若偶发未收音，向右调至 0.35s" textSize="11sp" textColor="#64748B" marginTop="4dp" />
+                        <seekbar id="sb_delay" max="10" progress="3" marginTop="12dp" />
+                        <horizontal w="*" marginTop="2dp">
+                            <text text="0.10s 更快" textSize="10sp" textColor="#64748B" layout_weight="1" />
+                            <text text="0.25s 推荐" textSize="10sp" textColor="#334155" layout_weight="1" gravity="center" />
+                            <text text="0.60s 更稳" textSize="10sp" textColor="#64748B" layout_weight="1" gravity="end" />
+                        </horizontal>
                     </vertical>
 
-                    {/* 卡片 4：黑曜石半透明玻璃日志卡 (28dp 超大圆角) */}
+                    {/* 卡片 5：黑曜石半透明玻璃日志卡 */}
                     <horizontal margin="10dp 20dp 6dp 8dp" gravity="center_vertical">
                         <text text="实时运行日志" textSize="12sp" textStyle="bold" textColor="#475569" layout_weight="1" />
                         <frame id="btn_copy_log" clickable="true">
@@ -232,16 +228,15 @@ ui.layout(
                         <text id="log_view" text="正在拉取日志..." textSize="11sp" typeface="monospace" textColor="#A7F3D0" lineSpacingExtra="3dp" />
                     </vertical>
 
-                    <text text="重启手机后：打开 Shizuku → 点此卡片顶部一键启动即可恢复" textSize="11sp" textColor="#64748B" gravity="center" marginTop="18dp" />
+                    <text text="重启手机后：打开 Shizuku → 点此页面顶部一键启动即可恢复" textSize="11sp" textColor="#64748B" gravity="center" marginTop="18dp" />
                 </vertical>
             </scroll>
         </vertical>
     </frame>
 );
 
-// ---------- 应用液态玻璃样式与硬件极光模糊 ----------
+// ---------- 应用 Liquid Glass 材质与极光模糊 ----------
 (function applyLiquidGlassTheme() {
-    // 1. 背景渐变与极光弥散球
     const rootBg = new LGGradient(
         LGGradient.Orientation.TL_BR,
         toIntColors(["#E5EFFD", "#F1F5FC", "#ECE8FC"])
@@ -253,7 +248,6 @@ ui.layout(
     ui.blob_violet.setBackground(makeAuroraBlob("#85A78BFA", "#00A78BFA"));
     ui.blob_cyan.setBackground(makeAuroraBlob("#8838BDF8", "#0038BDF8"));
 
-    // Android 12+ (API 31+) 硬件级 RenderEffect 高斯弥散，彻底柔化极光幕墙
     try {
         if (LGBuild.VERSION.SDK_INT >= 31) {
             const blur = android.graphics.RenderEffect.createBlurEffect(
@@ -263,39 +257,35 @@ ui.layout(
         }
     } catch (e) {}
 
-    // 2. 超大圆角液态玻璃卡片（30dp 主卡 / 28dp 黑曜石日志卡）
     const glassCard = () => makeLiquidGlass(30, ["#BFFFFFFF", "#82FFFFFF"], "#F0FFFFFF", 1.3, "#78FFFFFF");
     ui.card_hero.setBackground(glassCard());
-    ui.card_models.setBackground(glassCard());
+    ui.card_voice.setBackground(glassCard());
+    ui.card_power.setBackground(glassCard());
     ui.card_tuning.setBackground(glassCard());
+    ui.card_log.setBackground(makeLiquidGlass(28, ["#CC0F172A", "#B21E293B"], "#4AFFFFFF", 1.2, "#24FFFFFF"));
 
-    // 黑曜石磨砂玻璃日志卡
-    ui.card_log.setBackground(
-        makeLiquidGlass(28, ["#CC0F172A", "#B21E293B"], "#4AFFFFFF", 1.2, "#24FFFFFF")
-    );
-
-    // 3. 顶部刷新胶囊、辅助按钮胶囊与数值胶囊
     ui.btn_refresh.setBackground(makeLiquidGlass(99, ["#CCFFFFFF", "#8CFFFFFF"], "#F5FFFFFF", 1.2, "#80FFFFFF"));
     ui.btn_restart.setBackground(makeLiquidGlass(99, ["#B8FFFFFF", "#7AFFFFFF"], "#E6FFFFFF", 1.1, "#66FFFFFF"));
-    ui.btn_test.setBackground(makeLiquidGlass(99, ["#CCDBEAFE", "#94EFF6FF"], "#CC93C5FD", 1.1, "#66FFFFFF"));
+    ui.btn_test_voice.setBackground(makeLiquidGlass(99, ["#CCDBEAFE", "#94EFF6FF"], "#CC93C5FD", 1.0, "#66FFFFFF"));
+    ui.btn_test_power.setBackground(makeLiquidGlass(99, ["#CCDBEAFE", "#94EFF6FF"], "#CC93C5FD", 1.0, "#66FFFFFF"));
     ui.delay_pill.setBackground(makeLiquidGlass(99, ["#D9DBEAFE", "#99EFF6FF"], "#B393C5FD", 1.0, "#66FFFFFF"));
     ui.btn_copy_log.setBackground(makeLiquidGlass(99, ["#BFFFFFFF", "#88FFFFFF"], "#E6FFFFFF", 1.0, "#66FFFFFF"));
 
-    // 4. 给可点击元素挂上液态弹性按压反馈
     [
-        ui.btn_refresh, ui.btn_toggle, ui.btn_restart, ui.btn_test,
-        ui.opt_chatgpt_session, ui.opt_gemini_session, ui.opt_chatgpt_voice,
-        ui.btn_copy_log
+        ui.btn_refresh, ui.btn_toggle, ui.btn_restart,
+        ui.btn_test_voice, ui.btn_test_power, ui.btn_copy_log,
+        ui.v_chatgpt_session, ui.v_gemini_session, ui.v_chatgpt_voice, ui.v_off,
+        ui.p_chatgpt_session, ui.p_gemini_session, ui.p_chatgpt_voice, ui.p_off
     ].forEach(attachSpringTouch);
 })();
 
-// ---------- 状态与 Shizuku 通信 ----------
+// ---------- 状态管理与 Shizuku 通信 ----------
 let state = {
     running: false,
     pid: "",
-    mode: "chatgpt_session",
+    voice: "chatgpt_session",
+    power: "gemini_session",
     delay: "0.25",
-    power: "1",
     wakeupUid: "",
     role: "",
     logs: "",
@@ -337,33 +327,30 @@ function delayToProgress(delayStr) {
     return Math.max(0, Math.min(10, p));
 }
 
-function modeDisplayName(m) {
-    if (m === "chatgpt_session") return "ChatGPT 原生锁屏浮层";
-    if (m === "gemini_session" || m === "gemini") return "Gemini 原生锁屏浮层";
-    if (m === "chatgpt_voice") return "ChatGPT 全屏语音通话";
-    return m;
+function shortLabel(target) {
+    if (target === "chatgpt_session") return "ChatGPT 浮层";
+    if (target === "gemini_session" || target === "gemini") return "Gemini 浮层";
+    if (target === "chatgpt_voice") return "ChatGPT 全屏";
+    return "原厂小布";
 }
 
-function roleDisplayName(roleStr) {
-    if (!roleStr) return "未读取";
-    if (roleStr.indexOf("com.openai.chatgpt") >= 0) return "ChatGPT";
-    if (roleStr.indexOf("com.google.android.googlequicksearchbox") >= 0) return "Google / Gemini";
-    if (roleStr.indexOf("com.heytap.speechassist") >= 0) return "小布助手";
-    return roleStr.trim();
-}
-
-function paintModeOption(box, titleView, badgeBox, checkView, selected) {
+function paintTile(box, titleView, baseTitle, selected, accent) {
     if (selected) {
-        box.setBackground(makeLiquidGlass(22, ["#D6DBEAFE", "#A6EFF6FF"], "#CC60A5FA", 1.3, "#70FFFFFF"));
-        titleView.setTextColor(LGColor.parseColor("#1D4ED8"));
-        badgeBox.setBackground(makeLiquidGlass(99, ["#3B82F6", "#2563EB"], "#99FFFFFF", 1.0, "#55FFFFFF"));
-        checkView.setText("✓");
-        badgeBox.setVisibility(LGView.VISIBLE);
+        if (accent === "mint") {
+            box.setBackground(makeLiquidGlass(22, ["#D8D1FAE5", "#A8ECFDF5"], "#CC34D399", 1.3, "#70FFFFFF"));
+            titleView.setTextColor(LGColor.parseColor("#047857"));
+        } else if (accent === "slate") {
+            box.setBackground(makeLiquidGlass(22, ["#DCE2E8F0", "#B0F1F5F9"], "#CC94A3B8", 1.3, "#70FFFFFF"));
+            titleView.setTextColor(LGColor.parseColor("#334155"));
+        } else {
+            box.setBackground(makeLiquidGlass(22, ["#D6DBEAFE", "#A6EFF6FF"], "#CC60A5FA", 1.3, "#70FFFFFF"));
+            titleView.setTextColor(LGColor.parseColor("#1D4ED8"));
+        }
+        titleView.setText("✓ " + baseTitle);
     } else {
         box.setBackground(makeLiquidGlass(22, ["#78FFFFFF", "#4AFFFFFF"], "#B3FFFFFF", 1.0, "#48FFFFFF"));
         titleView.setTextColor(LGColor.parseColor("#0B1324"));
-        checkView.setText("");
-        badgeBox.setVisibility(LGView.INVISIBLE);
+        titleView.setText(baseTitle);
     }
 }
 
@@ -388,29 +375,36 @@ function renderUi() {
             ui.status_pill_text.setTextColor(LGColor.parseColor("#047857"));
             ui.status_pill_text.setText("● 运行中");
             ui.status_meta.setText("PID " + state.pid + (state.wakeupUid ? (" · UID " + state.wakeupUid) : ""));
-            ui.status_headline.setText("当前接管：" + modeDisplayName(state.mode));
+            ui.status_headline.setText("🎙 " + shortLabel(state.voice) + "  ·  🔘 " + shortLabel(state.power));
             ui.btn_toggle.setBackground(makeLiquidGlass(99, ["#F43F5E", "#E11D48"], "#8CFFFFFF", 1.2, "#4DFFFFFF"));
-            ui.btn_toggle_text.setText("停止转发（恢复原厂小布）");
+            ui.btn_toggle_text.setText("停止全部转发（恢复原厂小布）");
         } else {
             ui.status_pill.setBackground(makeLiquidGlass(99, ["#CCF1F5F9", "#99E2E8F0"], "#CCFFFFFF", 1.0, "#66FFFFFF"));
             ui.status_pill_text.setTextColor(LGColor.parseColor("#475569"));
             ui.status_pill_text.setText("● 已停止");
             ui.status_meta.setText("原厂小布生效中");
-            ui.status_headline.setText("语音唤醒转发未启动");
+            ui.status_headline.setText("转发守护未启动");
             ui.btn_toggle.setBackground(makeLiquidGlass(99, ["#10B981", "#059669"], "#8CFFFFFF", 1.2, "#4DFFFFFF"));
-            ui.btn_toggle_text.setText("启动语音唤醒转发");
+            ui.btn_toggle_text.setText("启动双入口语音唤醒转发");
         }
 
-        ui.status_subline.setText(
-            "默认数字助理：" + roleDisplayName(state.role) +
-            "  ·  电源键：" + (state.power === "1" ? "已开启" : "已关闭")
-        );
+        const roleName = state.role.indexOf("chatgpt") >= 0
+            ? "ChatGPT"
+            : (state.role.indexOf("googlequicksearchbox") >= 0 ? "Google / Gemini" : (state.role || "未读取"));
+        ui.status_subline.setText("当前系统默认助理：" + roleName + "（跨 AI 唤醒时自动热切）");
 
-        paintModeOption(ui.opt_chatgpt_session, ui.opt_chatgpt_session_title, ui.opt_chatgpt_session_badge, ui.opt_chatgpt_session_check, state.mode === "chatgpt_session");
-        paintModeOption(ui.opt_gemini_session, ui.opt_gemini_session_title, ui.opt_gemini_session_badge, ui.opt_gemini_session_check, state.mode === "gemini_session" || state.mode === "gemini");
-        paintModeOption(ui.opt_chatgpt_voice, ui.opt_chatgpt_voice_title, ui.opt_chatgpt_voice_badge, ui.opt_chatgpt_voice_check, state.mode === "chatgpt_voice");
+        // 语音唤醒 2x2
+        paintTile(ui.v_chatgpt_session, ui.v_chatgpt_session_t, "ChatGPT 浮层", state.voice === "chatgpt_session", "blue");
+        paintTile(ui.v_gemini_session, ui.v_gemini_session_t, "Gemini 浮层", state.voice === "gemini_session", "mint");
+        paintTile(ui.v_chatgpt_voice, ui.v_chatgpt_voice_t, "ChatGPT 全屏", state.voice === "chatgpt_voice", "blue");
+        paintTile(ui.v_off, ui.v_off_t, "原厂小布", state.voice === "off", "slate");
 
-        ui.sw_power.setChecked(state.power === "1");
+        // 长按电源键 2x2
+        paintTile(ui.p_chatgpt_session, ui.p_chatgpt_session_t, "ChatGPT 浮层", state.power === "chatgpt_session", "blue");
+        paintTile(ui.p_gemini_session, ui.p_gemini_session_t, "Gemini 浮层", state.power === "gemini_session", "mint");
+        paintTile(ui.p_chatgpt_voice, ui.p_chatgpt_voice_t, "ChatGPT 全屏", state.power === "chatgpt_voice", "blue");
+        paintTile(ui.p_off, ui.p_off_t, "原厂小布", state.power === "off", "slate");
+
         ui.delay_val_text.setText(state.delay + "s");
         ui.sb_delay.setProgress(delayToProgress(state.delay));
         ui.log_view.setText(state.logs && state.logs.trim() ? state.logs.trim() : "(暂无唤醒记录)");
@@ -438,15 +432,15 @@ function fetchStatusAsync(hintToast) {
 
                 state.running = /STATUS=RUNNING/.test(mainPart);
                 const pidM = mainPart.match(/pid=(\d+)/);
-                const modeM = mainPart.match(/mode=([a-z_]+)/);
+                const voiceM = mainPart.match(/voice=([a-z_]+)/);
+                const powerM = mainPart.match(/power=([a-z_]+)/);
                 const delayM = mainPart.match(/delay=([0-9.]+)s/);
-                const powerM = mainPart.match(/power=([01])/);
                 const uidM = mainPart.match(/WAKEUP_UID=(\d+)/);
 
                 state.pid = pidM ? pidM[1] : "";
-                state.mode = modeM ? modeM[1] : "chatgpt_session";
+                state.voice = voiceM ? voiceM[1] : "chatgpt_session";
+                state.power = powerM ? powerM[1] : "gemini_session";
                 state.delay = delayM ? delayM[1] : "0.25";
-                state.power = powerM ? powerM[1] : "1";
                 state.wakeupUid = uidM ? uidM[1] : "";
 
                 const logSplit = mainPart.split("--- RECENT LOG ---");
@@ -492,40 +486,52 @@ ui.btn_toggle.click(() => {
     if (state.running) {
         runActionAsync("sh " + LG_SCRIPT + " stop", "已停止，恢复原厂小布");
     } else {
-        runActionAsync("sh " + LG_SCRIPT + " start", "已启动语音唤醒转发");
+        runActionAsync("sh " + LG_SCRIPT + " start", "已启动双入口转发守护");
     }
 });
 
 ui.btn_restart.click(() => runActionAsync("sh " + LG_SCRIPT + " restart", "守护进程已重启"));
 
-ui.btn_test.click(() => {
-    toast("正在模拟唤醒当前 AI...");
-    threads.start(() => {
-        runShizuku("sh " + LG_SCRIPT + " test");
-    });
+ui.btn_test_voice.click(() => {
+    if (state.voice === "off") {
+        toast("当前语音唤醒设为“原厂小布”");
+        return;
+    }
+    toast("正在测试语音目标：" + shortLabel(state.voice));
+    threads.start(() => { runShizuku("sh " + LG_SCRIPT + " test voice"); });
 });
 
-ui.opt_chatgpt_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-mode chatgpt_session", "已切至 ChatGPT 锁屏浮层"));
-ui.opt_gemini_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-mode gemini_session", "已切至 Gemini 锁屏浮层"));
-ui.opt_chatgpt_voice.click(() => runActionAsync("sh " + LG_SCRIPT + " set-mode chatgpt_voice", "已切至 ChatGPT 全屏通话"));
-
-ui.sw_power.on("check", function (checked) {
-    if (isSyncingUi) return;
-    const val = checked ? "1" : "0";
-    runActionAsync("sh " + LG_SCRIPT + " set-power " + val, checked ? "电源键长按唤醒已开启" : "电源键长按唤醒已关闭");
+ui.btn_test_power.click(() => {
+    if (state.power === "off") {
+        toast("当前电源键设为“原厂小布”");
+        return;
+    }
+    toast("正在测试电源键目标：" + shortLabel(state.power));
+    threads.start(() => { runShizuku("sh " + LG_SCRIPT + " test power"); });
 });
+
+// 语音唤醒 4 选 1
+ui.v_chatgpt_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice chatgpt_session", "语音唤醒 → ChatGPT 浮层"));
+ui.v_gemini_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice gemini_session", "语音唤醒 → Gemini 浮层"));
+ui.v_chatgpt_voice.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice chatgpt_voice", "语音唤醒 → ChatGPT 全屏"));
+ui.v_off.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice off", "语音唤醒 → 保留原厂小布"));
+
+// 长按电源键 4 选 1
+ui.p_chatgpt_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target chatgpt_session", "长按电源键 → ChatGPT 浮层"));
+ui.p_gemini_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target gemini_session", "长按电源键 → Gemini 浮层"));
+ui.p_chatgpt_voice.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target chatgpt_voice", "长按电源键 → ChatGPT 全屏"));
+ui.p_off.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target off", "长按电源键 → 保留原厂小布"));
 
 ui.sb_delay.setOnSeekBarChangeListener({
     onProgressChanged: function (seekbar, progress, fromUser) {
         if (!fromUser) return;
-        const d = progressToDelay(progress);
-        ui.delay_val_text.setText(d + "s");
+        ui.delay_val_text.setText(progressToDelay(progress) + "s");
     },
     onStartTrackingTouch: function () {},
     onStopTrackingTouch: function (seekbar) {
         if (isSyncingUi) return;
         const d = progressToDelay(seekbar.getProgress());
-        runActionAsync("sh " + LG_SCRIPT + " set-mode " + state.mode + " " + d, "交接延迟已保存：" + d + "s");
+        runActionAsync("sh " + LG_SCRIPT + " set-delay " + d, "交接延迟已保存：" + d + "s");
     }
 });
 
@@ -534,5 +540,4 @@ ui.btn_copy_log.click(() => {
     toast("已复制运行日志到剪贴板");
 });
 
-// 页面打开立即异步拉取实时状态
 fetchStatusAsync(null);
