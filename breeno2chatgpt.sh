@@ -181,7 +181,7 @@ parse_chatgpt_ui() {
             } else if (desc ~ /^(关闭|close)$/) {
                 close_button = bounds; close_count++
             }
-            if (label ~ /^([0-9]+(\.[0-9]+)?[[:space:]]+)?(极高|pro|即时|低|中|高|instant|low|medium|standard|high|extra[ -]+high|xhigh)$/) {
+            if (label ~ /^([0-9]+(\.[0-9]+)?[[:space:]]*)?(极高|pro|即时|低|中|高|instant|low|medium|standard|high|extra[ -]+high|xhigh)$/) {
                 split(bounds, box, /[^0-9]+/)
                 label_bottom[++labels] = box[5]
                 label_level[labels] = level(label)
@@ -269,25 +269,30 @@ stop_ui_dump() {
 }
 
 wait_for_chatgpt_ui() {
-    ui_deadline=$(( $(xhigh_now) + 500 ))
+    ui_deadline=$(( $(xhigh_now) + ${2:-1200} ))
     while xhigh_owned && [ "$(xhigh_now)" -lt "$ui_deadline" ]; do
         : > "$XHIGH_UI_FILE" || return 1
         uiautomator dump "$XHIGH_UI_FILE" >/dev/null 2>&1 &
         dump_pid=$!
+        dump_deadline=$(( $(xhigh_now) + 800 ))
+        [ "$dump_deadline" -gt "$ui_deadline" ] && dump_deadline="$ui_deadline"
         while kill -0 "$dump_pid" 2>/dev/null; do
-            if ! xhigh_owned || [ "$(xhigh_now)" -ge "$ui_deadline" ]; then
+            if ! xhigh_owned || [ "$(xhigh_now)" -ge "$dump_deadline" ]; then
                 stop_ui_dump
-                return 1
+                break
             fi
             sleep 0.15
         done
-        wait "$dump_pid" 2>/dev/null
-        dump_pid=""
+        if [ -n "$dump_pid" ]; then
+            wait "$dump_pid" 2>/dev/null
+            dump_pid=""
+        fi
+        xhigh_owned || return 1
         ui_nodes="$(parse_chatgpt_ui "$XHIGH_UI_FILE")" || ui_nodes=""
         if printf '%s\n' "$ui_nodes" | grep -Eq "^($1) "; then
             return 0
         fi
-        sleep 0.15
+        sleep 0.25
     done
     return 1
 }
@@ -316,10 +321,12 @@ ensure_voice_slider_xhigh() {
             log_msg "ChatGPT 语音已在 6 极高"
             return 0
         fi
+        log_msg "检测到语音强度=$(ui_value effort 3)，点开滑块切至 6 极高"
         tap_chatgpt "$(ui_value effort)" || return 1
+        sleep 0.35
     fi
     if [ -z "$(ui_value selected)" ]; then
-        wait_for_chatgpt_ui 'selected' || return 1
+        wait_for_chatgpt_ui 'selected' 1200 || { log_msg "等待滑块档位文字超时"; return 1; }
     fi
 
     position=725
@@ -327,8 +334,9 @@ ensure_voice_slider_xhigh() {
     attempts=0
     while [ "$(ui_value selected)" != "xhigh" ] && [ "$attempts" -lt 4 ]; do
         tap_chatgpt "$(ui_value slider)" "$position" || return 1
+        sleep 0.35
         attempts=$((attempts + 1))
-        wait_for_chatgpt_ui 'selected' || return 1
+        wait_for_chatgpt_ui 'selected' 1200 || { log_msg "滑块点击后回读档位超时(pos=$position)"; return 1; }
         selected_level="$(ui_value selected)"
         if [ "$selected_level" = "xhigh" ]; then
             break
@@ -344,19 +352,23 @@ ensure_voice_slider_xhigh() {
     else
         tap_chatgpt "$(ui_value slider)" above || return 1
     fi
-    wait_for_chatgpt_ui 'dashboard' && [ "$(ui_value dashboard)" = "xhigh" ] || return 1
+    sleep 0.35
+    wait_for_chatgpt_ui 'dashboard' 1200 && [ "$(ui_value dashboard)" = "xhigh" ] || { log_msg "滑块收起后确认极高超时"; return 1; }
     log_msg "ChatGPT 语音已切换到 6 极高"
 }
 
 ensure_chatgpt_voice_xhigh() {
     if [ "$1" = "app_xhigh" ]; then
-        wait_for_chatgpt_ui 'effort|start|selected' || return 1
+        sleep 0.6
+        wait_for_chatgpt_ui 'effort|start|selected' 1200 || { log_msg "等待 ChatGPT 主页或语音界面超时"; return 1; }
         if [ -z "$(ui_value slider)" ] && [ -z "$(ui_value effort)" ]; then
             tap_chatgpt "$(ui_value start)" || return 1
-            wait_for_chatgpt_ui 'effort|selected' || return 1
+            sleep 1.0
+            wait_for_chatgpt_ui 'effort|selected' 1400 || { log_msg "点击开始语音后等待强度按钮超时"; return 1; }
         fi
     else
-        wait_for_chatgpt_ui 'effort|selected' || return 1
+        sleep 1.2
+        wait_for_chatgpt_ui 'effort|selected' 1400 || { log_msg "等待 /voice 强度按钮加载超时"; return 1; }
     fi
     ensure_voice_slider_xhigh
 }
