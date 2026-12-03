@@ -157,7 +157,21 @@ const AGSL_TRUE_LIQUID_GLASS = [
     "  float outAlpha;",
 
     "  if (uHasBg > 0.5) {",
-    // ===== 模式 A：高清壁纸穿透折射玻璃（GPU 13点奶油高斯柔焦 + 边缘 Snell 折射 + 微色散） =====
+    // ===== 模式 A：零泛白纯净光学玻璃（外卡清澈折射，内贴片消除重复叠加，绝不掺白漆） =====
+    "    if (uKind < 0.5) {",
+    // 未选子贴片：几乎完全隐透，直接透出外层玻璃的鲜活折射壁纸，彻底杜绝泛白
+    "      float3 subCol = uDark > 0.5 ? float3(0.0, 0.0, 0.0) : float3(0.05, 0.08, 0.14);",
+    "      float subA = (uDark > 0.5 ? 0.08 : 0.04) * mask;",
+    "      return half4(subCol * subA, subA);",
+    "    }",
+    "    if (uKind > 1.5 && uKind < 2.5) {",
+    // 选中态子贴片：纯净琉璃聚焦微层次（绝不刷白漆），靠柔和清晰反差 + 圆点凸显选中
+    "      float3 selCol = uDark > 0.5 ? float3(1.0, 1.0, 1.0) : float3(0.06, 0.09, 0.16);",
+    "      float selA = (uDark > 0.5 ? 0.11 : 0.10) + caust * 0.025;",
+    "      selA = clamp(selA, 0.0, 0.20) * mask;",
+    "      return half4(selCol * selA, selA);",
+    "    }",
+
     "    float edgeBand = max(r * 0.65, 22.0);",
     "    float edgeT = clamp(1.0 + d / edgeBand, 0.0, 1.0);",
     "    float e = 2.0;",
@@ -167,27 +181,23 @@ const AGSL_TRUE_LIQUID_GLASS = [
     "    ) + 0.0001);",
 
     "    float2 screenPos = uOffset + fragCoord;",
-    "    float bend = pow(edgeT, 2.4) * (uKind > 0.5 ? 16.0 : 9.0);",
+    "    float bend = pow(edgeT, 2.4) * 16.0;",
     "    float2 refrPos = screenPos - grad * bend;",
     "    float blurR = max(uBlurRad, 4.0);",
     "    float3 baseSample = sampleSmoothBg(refrPos, blurR);",
 
-    // 边缘极细腻物理色散（仅沿梯度偏移 R/B，保留丝滑清晰度）
     "    float disp = pow(edgeT, 2.2) * 2.0;",
     "    float rCh = uBgTex.eval(refrPos - grad * disp).r;",
     "    float bCh = uBgTex.eval(refrPos + grad * disp).b;",
-    "    float3 refrCol = mix(baseSample, float3(rCh, baseSample.g, bCh), clamp(pow(edgeT, 2.0) * 0.45, 0.0, 0.45));",
+    "    float3 refrCol = mix(baseSample, float3(rCh, baseSample.g, bCh), clamp(pow(edgeT, 2.0) * 0.40, 0.0, 0.40));",
 
+    // 仅做极轻微纯净色彩保真调光（0 掺白漆！不发白、不发灰）
     "    if (uDark > 0.5) {",
-    "      float dim = uKind > 1.5 ? 0.88 : (uKind > 0.5 ? 0.84 : 0.90);",
-    "      float selLift = uKind > 1.5 ? 0.075 : 0.0;",
-    "      outCol = refrCol * dim + float3(0.94, 0.97, 1.0) * (sweep * 0.045 + sss * 0.035 + caust * 0.055 + selLift);",
-    "      outAlpha = uKind > 1.5 ? 0.84 : (uKind > 0.5 ? 0.72 : 0.52);",
+    "      outCol = refrCol * 0.86 + float3(0.95, 0.98, 1.0) * (sweep * 0.022 + caust * 0.032);",
+    "      outAlpha = 0.88;",
     "    } else {",
-    "      float lift = uKind > 1.5 ? 0.20 : (uKind > 0.5 ? 0.10 : 0.04);",
-    "      outCol = mix(refrCol, float3(0.995, 0.998, 1.0), lift)",
-    "             + float3(1.0) * (sweep * 0.055 + sss * 0.035 + caust * 0.065);",
-    "      outAlpha = uKind > 1.5 ? 0.84 : (uKind > 0.5 ? 0.72 : 0.52);",
+    "      outCol = refrCol * 1.02 + float3(1.0) * (sweep * 0.025 + caust * 0.035);",
+    "      outAlpha = 0.88;",
     "    }",
     "  } else {",
     // ===== 模式 B：纯净单色空间上的超高通透薄玻璃（彻底去灰） =====
