@@ -1,28 +1,26 @@
 "ui";
 
 // ============================================================================
-// ChatGPT / Gemini 语音唤醒控制中心 — Liquid Glass Pro (光学级超大圆角液态玻璃)
-// 适用：ColorOS (OPPO / 一加 / 真我) 免 Root 语音唤醒 & 电源键独立路由
-// 特性：
-//   - 原生 Canvas 光学液态玻璃（32dp 超大圆角 + 彩虹色散折光边 + 弧形镜面高光 + 底部焦散反光）
-//   - 5 层硬件 RenderEffect 流动极光幕墙（带轻柔呼吸漂移，退出自动释放零耗电）
-//   - 定制液态玻璃 SeekBar 轨道与水滴高光滑块 + OvershootInterpolator 果冻 Q 弹按压
-//   - 一键切换 ☀️ 冰川浅色玻璃 / 🌙 极夜深色玻璃 双主题
+// Voice Assistant Control — True Optical Frameless Liquid Glass
+// 核心光学实现（Android 13+ / API 33+ 原生 GPU RuntimeShader AGSL）：
+//   - 真正无边框、零白边：边缘平滑消融，靠透镜体积折射、柔和落影与内部焦散自然立起
+//   - 自定义壁纸真实 Snell 透镜折射 + 微量 RGB 物理色散（setInputShader 实时采样背后壁纸，滚动跟随折射）
+//   - 内部体散射（Subsurface Scattering）+ 柔和流动焦散（Caustics）
+//   - 全页统一高通透玻璃选中态（彻底告别实心黑/白塑料块）
 // 依赖：Shizuku 已运行并授权给 AutoJs6；核心脚本 /data/local/tmp/breeno2chatgpt.sh
 // ============================================================================
 
 const LG_SCRIPT = "/data/local/tmp/breeno2chatgpt.sh";
+const BG_CACHE_PATH = "/sdcard/脚本/.voice_control_bg.jpg";
+const REQ_PICK_BG = 10421;
 
 const LGColor = android.graphics.Color;
 const LGView = android.view.View;
 const LGMotionEvent = android.view.MotionEvent;
 const LGPaint = android.graphics.Paint;
-const LGRectF = android.graphics.RectF;
-const LGPath = android.graphics.Path;
 const LGShader = android.graphics.Shader;
-const LGLinearGradient = android.graphics.LinearGradient;
-const LGRadialGradient = android.graphics.RadialGradient;
-const LGSweepGradient = android.graphics.SweepGradient;
+const LGBitmapShader = android.graphics.BitmapShader;
+const LGMatrix = android.graphics.Matrix;
 const LGGradient = android.graphics.drawable.GradientDrawable;
 const LGLayer = android.graphics.drawable.LayerDrawable;
 const LGClipDrawable = android.graphics.drawable.ClipDrawable;
@@ -30,13 +28,17 @@ const LGDrawable = android.graphics.drawable.Drawable;
 const LGPixelFormat = android.graphics.PixelFormat;
 const LGBuild = android.os.Build;
 const LGArray = java.lang.reflect.Array;
-const LGObjectAnimator = android.animation.ObjectAnimator;
 const LGValueAnimator = android.animation.ValueAnimator;
 const LGDecelerate = android.view.animation.DecelerateInterpolator;
-const LGOvershoot = android.view.animation.OvershootInterpolator;
-const LGAccelerateDecelerate = android.view.animation.AccelerateDecelerateInterpolator;
+const LGLinearInterp = android.view.animation.LinearInterpolator;
 const LGGravity = android.view.Gravity;
-const LG_DENSITY = context.getResources().getDisplayMetrics().density;
+const LGBitmapFactory = android.graphics.BitmapFactory;
+const LGBitmap = android.graphics.Bitmap;
+const LGCanvas = android.graphics.Canvas;
+const LGIntent = android.content.Intent;
+const LG_DM = context.getResources().getDisplayMetrics();
+const LG_DENSITY = LG_DM.density;
+const HAS_AGSL = LGBuild.VERSION.SDK_INT >= 33;
 
 function dp(v) {
     return Math.round(v * LG_DENSITY);
@@ -54,14 +56,6 @@ function toIntColors(hexList) {
     return arr;
 }
 
-function toFloatArray(numList) {
-    const arr = LGArray.newInstance(java.lang.Float.TYPE, numList.length);
-    for (let i = 0; i < numList.length; i++) {
-        LGArray.setFloat(arr, i, numList[i]);
-    }
-    return arr;
-}
-
 function toDrawableArray(list) {
     const arr = LGArray.newInstance(LGDrawable, list.length);
     for (let i = 0; i < list.length; i++) {
@@ -70,621 +64,813 @@ function toDrawableArray(list) {
     return arr;
 }
 
-// ---------- 光学级 Canvas Liquid Glass 绘制器 ----------
-// 支持：超大连续圆角、柔和环境阴影、斜向半透明玻璃本体、顶部弧形弯月高光、底部焦散反光、360° 彩虹色散折射描边
-function makeOpticalGlass(opts) {
-    const radiusPx = dpf(opts.radius || 30);
-    const bodyColors = toIntColors(opts.body || ["#96FFFFFF", "#58FFFFFF", "#72FFFFFF"]);
-    const rimColors = toIntColors(opts.rim || ["#F5FFFFFF", "#B8BAE6FD", "#70FFFFFF", "#A8C4B5FD", "#F5FFFFFF"]);
-    const glossTop = LGColor.parseColor(opts.glossTop || "#7EFFFFFF");
-    const glossMid = LGColor.parseColor(opts.glossMid || "#1AFFFFFF");
-    const causticColor = LGColor.parseColor(opts.caustic || "#48FFFFFF");
-    const strokePx = dpf(opts.stroke || 1.35);
-    const padPx = dpf(opts.shadowPad || 0);
-    const shadowColor = opts.shadow ? LGColor.parseColor(opts.shadow) : 0;
+// ---------- AGSL 1：纯净单色建筑光影底（无壁纸时使用，极简克制零花哨） ----------
+const AGSL_BACKDROP = [
+    "uniform float2 uRes;",
+    "uniform float uTime;",
+    "uniform float uDark;",
+    "half4 main(float2 fragCoord) {",
+    "  float2 uv = fragCoord / uRes;",
+    "  float t = uTime * 0.14;",
+    "  float arc1 = exp(-pow((uv.x * 0.62 + uv.y * 0.48 - 0.50 - 0.04 * sin(t)) / 0.34, 2.0));",
+    "  float arc2 = exp(-pow((uv.x * 0.38 - uv.y * 0.58 + 0.34 + 0.03 * cos(t * 0.7)) / 0.36, 2.0));",
+    "  if (uDark > 0.5) {",
+    "    float3 base = mix(float3(0.032, 0.036, 0.048), float3(0.064, 0.072, 0.094), uv.y);",
+    "    float3 col = base + float3(0.10, 0.12, 0.16) * (arc1 * 0.52 + arc2 * 0.28);",
+    "    return half4(col, 1.0);",
+    "  } else {",
+    "    float3 base = mix(float3(0.845, 0.864, 0.892), float3(0.790, 0.816, 0.854), uv.y);",
+    "    float3 col = mix(base, float3(0.965, 0.975, 0.99), clamp(arc1 * 0.42 + arc2 * 0.22, 0.0, 0.58));",
+    "    return half4(col, 1.0);",
+    "  }",
+    "}"
+].join("\n");
 
+// ---------- AGSL 2：超薄平整无框现代液态玻璃（零投影、零凸起、零白边 + 焦散 + 体散射 + 壁纸折射） ----------
+const AGSL_TRUE_LIQUID_GLASS = [
+    "uniform shader uBgTex;",    // 自定义壁纸柔焦采样层（无壁纸时绑定 2x2 占位）
+    "uniform float2 uRes;",      // 当前卡片宽高
+    "uniform float2 uOffset;",   // 当前卡片相对屏幕左上角的实时坐标（滚动同步）
+    "uniform float uRadius;",    // 超大连续圆角半径
+    "uniform float uTime;",
+    "uniform float uDark;",      // 1=深色曜石, 0=浅色晨雾
+    "uniform float uHasBg;",     // 1=壁纸折射模式, 0=纯净单色空间
+    "uniform float uKind;",      // 0=子磁贴未选, 1=主玻璃卡, 2=玻璃选中态, 3=主控激活胶囊
+
+    "float sdRoundBox(float2 p, float2 b, float r) {",
+    "  float2 q = abs(p) - b + r;",
+    "  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;",
+    "}",
+
+    // 平滑物理水面焦散（轻盈柔和，绝不显厚重凸起）
+    "float causticField(float2 p, float t) {",
+    "  float a = sin(p.x * 2.0 + t * 0.34 + sin(p.y * 1.8 - t * 0.26));",
+    "  float b = cos(p.y * 2.2 - t * 0.28 + sin(p.x * 1.6 + t * 0.22));",
+    "  float v = 1.0 - abs(a + b) * 0.5;",
+    "  return pow(clamp(v, 0.0, 1.0), 3.8);",
+    "}",
+
+    "half4 main(float2 fragCoord) {",
+    "  float2 halfSz = uRes * 0.5;",
+    "  float2 p = fragCoord - halfSz;",
+    "  float r = min(uRadius, min(halfSz.x, halfSz.y));",
+    "  float d = sdRoundBox(p, halfSz, r);",
+
+    // 零投影、零凸起、零白边：丝滑抗锯齿边缘直接消融
+    "  float mask = 1.0 - smoothstep(-1.2, 0.7, d);",
+    "  if (mask <= 0.001) return half4(0.0);",
+
+    "  float2 uv = fragCoord / uRes;",
+    "  float2 uvAspect = fragCoord / max(uRes.x, uRes.y);",
+    "  float drift = 0.06 * sin(uTime * 0.22);",
+
+    // 1) 超薄平面斜向柔光掠过（Flat Specular Sweep，完全平整现代感，绝无凸起枕头感）
+    "  float sweep = exp(-pow((uv.x * 0.75 + uv.y * 0.55 - 0.36 - drift) / 0.42, 2.0));",
+    // 2) 柔和内部体散射（极轻盈漫反射）
+    "  float sss = exp(-length((uv - float2(0.30 + drift, 0.18)) * float2(1.0, 1.35)) * 1.75);",
+    // 3) 内部平滑水面焦散光波（离边缘柔滑淡入，不形成边框）
+    "  float innerSoft = smoothstep(0.0, -22.0, d);",
+    "  float caust = causticField(uvAspect * 2.1, uTime) * (0.30 + 0.70 * innerSoft);",
+
+    "  float3 outCol;",
+    "  float outAlpha;",
+
+    "  if (uHasBg > 0.5) {",
+    // ===== 模式 A：超薄壁纸穿透折射玻璃（轻盈边缘 Snell 折射 + 微量物理色散 + 焦散） =====
+    "    float edgeBand = max(r * 0.65, 22.0);",
+    "    float edgeT = clamp(1.0 + d / edgeBand, 0.0, 1.0);",
+    "    float e = 2.0;",
+    "    float2 grad = normalize(float2(",
+    "      sdRoundBox(p + float2(e, 0.0), halfSz, r) - sdRoundBox(p - float2(e, 0.0), halfSz, r),",
+    "      sdRoundBox(p + float2(0.0, e), halfSz, r) - sdRoundBox(p - float2(0.0, e), halfSz, r)",
+    "    ) + 0.0001);",
+
+    "    float2 screenPos = uOffset + fragCoord;",
+    "    float bend = pow(edgeT, 2.4) * (uKind > 0.5 ? 18.0 : 10.0);",
+    "    float2 refrPos = screenPos - grad * bend;",
+    "    float disp = pow(edgeT, 2.2) * 1.8;",
+    "    half4 sR = uBgTex.eval(refrPos - grad * disp);",
+    "    half4 sG = uBgTex.eval(refrPos);",
+    "    half4 sB = uBgTex.eval(refrPos + grad * disp);",
+    "    float3 refrCol = float3(sR.r, sG.g, sB.b);",
+
+    "    if (uDark > 0.5) {",
+    "      float dim = uKind > 1.5 ? 0.64 : (uKind > 0.5 ? 0.72 : 0.80);",
+    "      float selLift = uKind > 1.5 ? 0.13 : 0.0;",
+    "      outCol = refrCol * dim + float3(0.07, 0.09, 0.13) * (0.14 + 0.10 * uKind)",
+    "             + float3(0.92, 0.96, 1.0) * (sweep * 0.065 + sss * 0.055 + caust * 0.07 + selLift);",
+    "      outAlpha = 0.92;",
+    "    } else {",
+    "      float lift = uKind > 1.5 ? 0.42 : (uKind > 0.5 ? 0.22 : 0.11);",
+    "      outCol = mix(refrCol, float3(0.99, 0.995, 1.0), lift)",
+    "             + float3(1.0) * (sweep * 0.08 + sss * 0.06 + caust * 0.085);",
+    "      outAlpha = 0.92;",
+    "    }",
+    "  } else {",
+    // ===== 模式 B：纯净单色空间上的超薄扁平高通透玻璃 =====
+    "    if (uDark > 0.5) {",
+    "      float3 tint = float3(0.88, 0.92, 0.98);",
+    "      float baseA = uKind > 2.5 ? 0.20 : (uKind > 1.5 ? 0.16 : (uKind > 0.5 ? 0.072 : 0.036));",
+    "      outCol = tint * (0.28 + 0.22 * sweep + 0.18 * sss) + float3(0.95, 0.98, 1.0) * (caust * 0.14);",
+    "      outAlpha = baseA + sweep * 0.035 + sss * 0.025 + caust * 0.038;",
+    "    } else {",
+    "      float3 tint = float3(0.99, 0.995, 1.0);",
+    "      float baseA = uKind > 2.5 ? 0.56 : (uKind > 1.5 ? 0.48 : (uKind > 0.5 ? 0.22 : 0.10));",
+    "      outCol = tint * (0.94 + 0.06 * sweep) + float3(1.0) * (caust * 0.14 + sss * 0.06);",
+    "      outAlpha = baseA + sweep * 0.045 + sss * 0.035 + caust * 0.055;",
+    "    }",
+    "  }",
+
+    "  outAlpha = clamp(outAlpha, 0.0, 0.94) * mask;",
+    "  outCol = clamp(outCol, 0.0, 1.0);",
+    "  return half4(outCol * outAlpha, outAlpha);",
+    "}"
+].join("\n");
+
+// ---------- 全局共享状态（光学时钟 + 壁纸折射 Shader 纹理） ----------
+let lgClock = 0.0;
+let liveOpticalDrawables = [];
+let lgAnimator = null;
+let sharedBgShader = null; // 经平滑柔焦后供 AGSL 透镜采样的全屏壁纸 BitmapShader
+let dummyShader = null;
+
+function initDummyShader() {
+    const bmp = LGBitmap.createBitmap(2, 2, LGBitmap.Config.ARGB_8888);
+    dummyShader = new LGBitmapShader(bmp, LGShader.TileMode.CLAMP, LGShader.TileMode.CLAMP);
+}
+initDummyShader();
+
+// 对 Bitmap 做轻量级多轮下采样双线性平滑，生成极丝滑的玻璃穿透模糊纹理（120fps 零卡顿）
+function buildRefractBgShader(srcBmp, screenW, screenH, blurLevel) {
+    if (!srcBmp || screenW <= 0 || screenH <= 0) return null;
     try {
-        return new LGDrawable({
+        // 先按 centerCrop 裁剪缩放到屏幕比例
+        const sw = srcBmp.getWidth();
+        const sh = srcBmp.getHeight();
+        const scale = Math.max(screenW / sw, screenH / sh);
+        const dw = Math.round(sw * scale);
+        const dh = Math.round(sh * scale);
+        const dx = Math.round((screenW - dw) * 0.5);
+        const dy = Math.round((screenH - dh) * 0.5);
+
+        // 下采样倍率决定玻璃内部模糊柔和度（高通透微磨砂质感）
+        const down = blurLevel === 0 ? 5 : (blurLevel === 1 ? 10 : 18);
+        const tw = Math.max(32, Math.round(screenW / down));
+        const th = Math.max(32, Math.round(screenH / down));
+
+        const small = LGBitmap.createBitmap(tw, th, LGBitmap.Config.ARGB_8888);
+        const c = new LGCanvas(small);
+        const p = new LGPaint(LGPaint.FILTER_BITMAP_FLAG | LGPaint.ANTI_ALIAS_FLAG);
+        const m = new LGMatrix();
+        m.postScale(scale / down, scale / down);
+        m.postTranslate(dx / down, dy / down);
+        c.drawBitmap(srcBmp, m, p);
+
+        // 二次平滑消除像素块，得到丝绒般柔和的折射底纹
+        const mid = LGBitmap.createScaledBitmap(small, Math.max(16, Math.round(tw * 0.6)), Math.max(16, Math.round(th * 0.6)), true);
+        const smooth = LGBitmap.createScaledBitmap(mid, tw, th, true);
+        small.recycle();
+        mid.recycle();
+
+        const shader = new LGBitmapShader(smooth, LGShader.TileMode.CLAMP, LGShader.TileMode.CLAMP);
+        const sm = new LGMatrix();
+        sm.setScale(screenW / tw, screenH / th);
+        shader.setLocalMatrix(sm);
+        return shader;
+    } catch (e) {
+        return null;
+    }
+}
+
+function makeBackdropDrawable(getDark) {
+    if (!HAS_AGSL) {
+        return new LGGradient(
+            LGGradient.Orientation.TOP_BOTTOM,
+            toIntColors(getDark() ? ["#090B10", "#11141C"] : ["#E4E8EF", "#D6DDE8"])
+        );
+    }
+    try {
+        const shader = new android.graphics.RuntimeShader(AGSL_BACKDROP);
+        const paint = new LGPaint(LGPaint.ANTI_ALIAS_FLAG);
+        const drawable = new LGDrawable({
             draw: function (canvas) {
                 const b = this.getBounds();
                 const w = b.width();
                 const h = b.height();
                 if (w <= 0 || h <= 0) return;
-
-                const inset = strokePx * 0.6 + padPx;
-                const rect = new LGRectF(inset, inset, w - inset, h - inset);
-                const r = Math.min(radiusPx, Math.min(rect.width(), rect.height()) * 0.5);
-
-                // 0. 极柔环境淡影（仅当开启 shadow 时绘制）
-                if (shadowColor !== 0 && padPx > 0) {
-                    const shPaint = new LGPaint(LGPaint.ANTI_ALIAS_FLAG);
-                    shPaint.setStyle(LGPaint.Style.FILL);
-                    shPaint.setColor(shadowColor);
-                    const shRect = new LGRectF(rect.left + dpf(1), rect.top + dpf(4), rect.right - dpf(1), rect.bottom + dpf(4));
-                    canvas.drawRoundRect(shRect, r, r, shPaint);
-                }
-
-                // 1. 半透明液态玻璃本体（斜向多段透光）
-                const bodyPaint = new LGPaint(LGPaint.ANTI_ALIAS_FLAG);
-                bodyPaint.setStyle(LGPaint.Style.FILL);
-                bodyPaint.setShader(new LGLinearGradient(
-                    rect.left, rect.top, rect.right, rect.bottom,
-                    bodyColors, toFloatArray([0.0, 0.55, 1.0]), LGShader.TileMode.CLAMP
-                ));
-                canvas.drawRoundRect(rect, r, r, bodyPaint);
-
-                // 裁剪到圆角玻璃内部，绘制内部光学折射层
-                const saveCount = canvas.save();
-                const clipPath = new LGPath();
-                clipPath.addRoundRect(rect, r, r, LGPath.Direction.CW);
-                canvas.clipPath(clipPath);
-
-                // 2. 顶部弧形弯月镜面高光（Curved Specular Crown）
-                const crownH = Math.max(dpf(26), rect.height() * 0.44);
-                const crownPaint = new LGPaint(LGPaint.ANTI_ALIAS_FLAG);
-                crownPaint.setStyle(LGPaint.Style.FILL);
-                crownPaint.setShader(new LGLinearGradient(
-                    rect.left, rect.top, rect.left, rect.top + crownH,
-                    toIntColors([opts.glossTop || "#7EFFFFFF", opts.glossMid || "#1AFFFFFF", "#00FFFFFF"]),
-                    toFloatArray([0.0, 0.48, 1.0]),
-                    LGShader.TileMode.CLAMP
-                ));
-                canvas.drawRect(rect.left, rect.top, rect.right, rect.top + crownH, crownPaint);
-
-                // 3. 左上局部聚光点（Lens Hotspot，模拟曲面折射亮斑）
-                const hotPaint = new LGPaint(LGPaint.ANTI_ALIAS_FLAG);
-                hotPaint.setStyle(LGPaint.Style.FILL);
-                hotPaint.setShader(new LGRadialGradient(
-                    rect.left + rect.width() * 0.22,
-                    rect.top + dpf(4),
-                    Math.max(dpf(60), rect.width() * 0.52),
-                    toIntColors([opts.hotspot || "#44FFFFFF", "#00FFFFFF"]),
-                    null,
-                    LGShader.TileMode.CLAMP
-                ));
-                canvas.drawRect(rect.left, rect.top, rect.right, rect.top + crownH * 1.1, hotPaint);
-
-                // 4. 底部内壁焦散微反光（Caustic Bottom Rim）
-                const causticH = Math.min(dpf(20), rect.height() * 0.22);
-                const cPaint = new LGPaint(LGPaint.ANTI_ALIAS_FLAG);
-                cPaint.setStyle(LGPaint.Style.FILL);
-                cPaint.setShader(new LGLinearGradient(
-                    rect.left, rect.bottom - causticH, rect.left, rect.bottom,
-                    toIntColors(["#00FFFFFF", opts.caustic || "#48FFFFFF"]),
-                    null,
-                    LGShader.TileMode.CLAMP
-                ));
-                canvas.drawRect(rect.left, rect.bottom - causticH, rect.right, rect.bottom, cPaint);
-
-                canvas.restoreToCount(saveCount);
-
-                // 5. 360° 彩虹色散折射描边（Chromatic Specular Rim）
-                const rimPaint = new LGPaint(LGPaint.ANTI_ALIAS_FLAG);
-                rimPaint.setStyle(LGPaint.Style.STROKE);
-                rimPaint.setStrokeWidth(strokePx);
-                rimPaint.setShader(new LGSweepGradient(
-                    rect.centerX(), rect.centerY(),
-                    rimColors,
-                    toFloatArray([0.0, 0.25, 0.5, 0.78, 1.0])
-                ));
-                canvas.drawRoundRect(rect, r, r, rimPaint);
+                shader.setFloatUniform("uRes", w, h);
+                shader.setFloatUniform("uTime", lgClock);
+                shader.setFloatUniform("uDark", getDark() ? 1.0 : 0.0);
+                paint.setShader(shader);
+                canvas.drawRect(0, 0, w, h, paint);
             },
             setAlpha: function () {},
             setColorFilter: function () {},
-            getOpacity: function () { return LGPixelFormat.TRANSLUCENT; }
+            getOpacity: function () { return LGPixelFormat.OPAQUE; }
         });
+        liveOpticalDrawables.push(drawable);
+        return drawable;
     } catch (e) {
-        // 极端兼容兜底
-        const fb = new LGGradient(LGGradient.Orientation.TL_BR, bodyColors);
-        fb.setCornerRadius(radiusPx);
-        return fb;
+        return new LGGradient(
+            LGGradient.Orientation.TOP_BOTTOM,
+            toIntColors(getDark() ? ["#090B10", "#11141C"] : ["#E4E8EF", "#D6DDE8"])
+        );
     }
 }
 
-// 定制液态玻璃 SeekBar 轨道与水滴圆珠滑块
-function styleLiquidSeekBar(seekbar, darkMode) {
-    try {
-        const trackBg = new LGGradient(
-            LGGradient.Orientation.LEFT_RIGHT,
-            toIntColors(darkMode ? ["#33FFFFFF", "#22FFFFFF"] : ["#55FFFFFF", "#38CBD5E1"])
-        );
-        trackBg.setCornerRadius(dp(99));
-        trackBg.setStroke(dp(1), LGColor.parseColor(darkMode ? "#40FFFFFF" : "#A6FFFFFF"));
+// 绑定到具体 hostView 的物理光学液态玻璃（自动读取 hostView 屏幕位置，滚动时折射画面实时跟手！）
+function makeTrueLiquidGlass(hostView, radiusDp, kindVal, getDark, getHasBg) {
+    const rPx = dpf(radiusDp || 30);
+    if (HAS_AGSL) {
+        try {
+            const shader = new android.graphics.RuntimeShader(AGSL_TRUE_LIQUID_GLASS);
+            const paint = new LGPaint(LGPaint.ANTI_ALIAS_FLAG);
+            const loc = LGArray.newInstance(java.lang.Integer.TYPE, 2);
+            const rootLoc = LGArray.newInstance(java.lang.Integer.TYPE, 2);
+            const drawable = new LGDrawable({
+                draw: function (canvas) {
+                    const b = this.getBounds();
+                    const w = b.width();
+                    const h = b.height();
+                    if (w <= 0 || h <= 0) return;
 
-        const progFill = new LGGradient(
-            LGGradient.Orientation.LEFT_RIGHT,
-            toIntColors(darkMode ? ["#38BDF8", "#6366F1"] : ["#3B82F6", "#06B6D4"])
-        );
-        progFill.setCornerRadius(dp(99));
-        const progClip = new LGClipDrawable(progFill, LGGravity.LEFT, LGClipDrawable.HORIZONTAL);
+                    let ox = 0.0, oy = 0.0;
+                    const useBg = getHasBg() && sharedBgShader != null;
+                    if (useBg && hostView) {
+                        try {
+                            hostView.getLocationInWindow(loc);
+                            ui.root_frame.getLocationInWindow(rootLoc);
+                            ox = LGArray.getInt(loc, 0) - LGArray.getInt(rootLoc, 0);
+                            oy = LGArray.getInt(loc, 1) - LGArray.getInt(rootLoc, 1);
+                        } catch (e) {}
+                    }
 
-        const trackLayer = new LGLayer(toDrawableArray([trackBg, progClip]));
-        trackLayer.setId(0, android.R.id.background);
-        trackLayer.setId(1, android.R.id.progress);
-        trackLayer.setLayerInset(0, 0, dp(7), 0, dp(7));
-        trackLayer.setLayerInset(1, 0, dp(7), 0, dp(7));
-        seekbar.setProgressDrawable(trackLayer);
-
-        // 水滴高光玻璃圆珠 Thumb
-        const thumbOuter = new LGGradient(
-            LGGradient.Orientation.TL_BR,
-            toIntColors(darkMode ? ["#F8FAFC", "#CBD5E1"] : ["#FFFFFFFF", "#E0F2FE"])
-        );
-        thumbOuter.setShape(LGGradient.OVAL);
-        thumbOuter.setSize(dp(24), dp(24));
-        thumbOuter.setStroke(dp(1.5), LGColor.parseColor(darkMode ? "#9938BDF8" : "#CC3B82F6"));
-
-        const thumbDot = new LGGradient();
-        thumbDot.setShape(LGGradient.OVAL);
-        thumbDot.setColor(LGColor.parseColor(darkMode ? "#38BDF8" : "#2563EB"));
-
-        const thumbLayer = new LGLayer(toDrawableArray([thumbOuter, thumbDot]));
-        thumbLayer.setLayerInset(1, dp(7), dp(7), dp(7), dp(7));
-        seekbar.setThumb(thumbLayer);
-        seekbar.setSplitTrack(false);
-    } catch (e) {}
-}
-
-function makeAuroraBlob(centerHex, edgeHex, radiusDp) {
-    const d = new LGGradient();
-    d.setGradientType(LGGradient.RADIAL_GRADIENT);
-    d.setColors(toIntColors([centerHex, edgeHex]));
-    d.setGradientRadius(dp(radiusDp || 200));
+                    shader.setInputShader("uBgTex", useBg ? sharedBgShader : dummyShader);
+                    shader.setFloatUniform("uRes", w, h);
+                    shader.setFloatUniform("uOffset", ox, oy);
+                    shader.setFloatUniform("uRadius", rPx);
+                    shader.setFloatUniform("uTime", lgClock);
+                    shader.setFloatUniform("uDark", getDark() ? 1.0 : 0.0);
+                    shader.setFloatUniform("uHasBg", useBg ? 1.0 : 0.0);
+                    shader.setFloatUniform("uKind", kindVal);
+                    paint.setShader(shader);
+                    canvas.drawRect(0, 0, w, h, paint);
+                },
+                setAlpha: function () {},
+                setColorFilter: function () {},
+                getOpacity: function () { return LGPixelFormat.TRANSLUCENT; }
+            });
+            liveOpticalDrawables.push(drawable);
+            return drawable;
+        } catch (e) {}
+    }
+    const d = new LGGradient(
+        LGGradient.Orientation.TL_BR,
+        toIntColors(getDark() ? ["#1CFFFFFF", "#0CFFFFFF"] : ["#3CFFFFFF", "#1EFFFFFF"])
+    );
+    d.setCornerRadius(rPx);
     return d;
 }
 
-// 果冻 Q 弹水滴按压反馈（OvershootInterpolator）
-function attachLiquidSpring(view) {
+function attachSubtleTouch(view) {
     view.setOnTouchListener(new android.view.View.OnTouchListener({
         onTouch: function (v, event) {
             const act = event.getAction();
             if (act === LGMotionEvent.ACTION_DOWN) {
-                v.animate().scaleX(0.955).scaleY(0.955).setDuration(90).setInterpolator(new LGDecelerate()).start();
+                v.animate().scaleX(0.972).scaleY(0.972).alpha(0.88).setDuration(85).setInterpolator(new LGDecelerate()).start();
             } else if (act === LGMotionEvent.ACTION_UP || act === LGMotionEvent.ACTION_CANCEL) {
-                v.animate().scaleX(1.0).scaleY(1.0).setDuration(240).setInterpolator(new LGOvershoot(2.2)).start();
+                v.animate().scaleX(1.0).scaleY(1.0).alpha(1.0).setDuration(150).setInterpolator(new LGDecelerate()).start();
             }
             return false;
         }
     }));
 }
 
+function styleMinimalSeekBar(seekbar, dark) {
+    try {
+        const bgCol = LGColor.parseColor(dark ? "#28FFFFFF" : "#220F172A");
+        const fgCol = LGColor.parseColor(dark ? "#D8FFFFFF" : "#CC0F172A");
+        const trackH = dpf(4);
+        const trackDrawable = new LGDrawable({
+            draw: function (canvas) {
+                const b = this.getBounds();
+                const w = b.width();
+                const h = b.height();
+                if (w <= 0 || h <= 0) return;
+                const cy = h * 0.5;
+                const top = cy - trackH * 0.5;
+                const bot = cy + trackH * 0.5;
+                const r = trackH * 0.5;
+
+                const pBg = new LGPaint(LGPaint.ANTI_ALIAS_FLAG);
+                pBg.setColor(bgCol);
+                canvas.drawRoundRect(new android.graphics.RectF(0, top, w, bot), r, r, pBg);
+
+                const max = Math.max(1, seekbar.getMax());
+                const ratio = Math.max(0, Math.min(1, seekbar.getProgress() / max));
+                if (ratio > 0.001) {
+                    const pFg = new LGPaint(LGPaint.ANTI_ALIAS_FLAG);
+                    pFg.setColor(fgCol);
+                    canvas.drawRoundRect(new android.graphics.RectF(0, top, w * ratio, bot), r, r, pFg);
+                }
+            },
+            setAlpha: function () {},
+            setColorFilter: function () {},
+            getOpacity: function () { return LGPixelFormat.TRANSLUCENT; }
+        });
+        seekbar.setProgressDrawable(trackDrawable);
+
+        const thumb = new LGGradient();
+        thumb.setShape(LGGradient.OVAL);
+        thumb.setSize(dp(18), dp(18));
+        thumb.setColor(LGColor.parseColor(dark ? "#F8FAFC" : "#0F172A"));
+        seekbar.setThumb(thumb);
+        seekbar.setSplitTrack(false);
+    } catch (e) {}
+}
+
 // ---------- 页面布局 ----------
 ui.layout(
-    <frame id="root_frame" w="*" h="*" bg="#DCE8FC">
-        {/* 5 层流动极光幕墙（Android 12+ 硬件 RenderEffect 110px 模糊 + 缓慢漂移动画） */}
-        <frame id="aurora_layer" w="*" h="*">
-            <view id="blob_1" w="390dp" h="390dp" layout_gravity="top|left" marginLeft="-110dp" marginTop="-90dp" />
-            <view id="blob_2" w="360dp" h="360dp" layout_gravity="top|right" marginRight="-110dp" marginTop="70dp" />
-            <view id="blob_3" w="400dp" h="400dp" layout_gravity="center_vertical|left" marginLeft="-100dp" marginTop="40dp" />
-            <view id="blob_4" w="370dp" h="370dp" layout_gravity="bottom|right" marginRight="-90dp" marginBottom="110dp" />
-            <view id="blob_5" w="340dp" h="340dp" layout_gravity="bottom|left" marginLeft="30dp" marginBottom="-100dp" />
-        </frame>
+    <frame id="root_frame" w="*" h="*">
+        {/* 自定义壁纸层 */}
+        <img id="bg_image" w="*" h="*" scaleType="centerCrop" visibility="gone" />
+        <view id="bg_scrim" w="*" h="*" visibility="gone" />
 
-        {/* 前景液态玻璃内容层 */}
         <vertical w="*" h="*">
-            {/* 顶部导航区 */}
-            <horizontal padding="20dp 16dp 16dp 10dp" gravity="center_vertical">
-                <frame id="brand_badge" w="42dp" h="42dp" marginRight="12dp">
-                    <text id="brand_icon" text="✦" textSize="20sp" textStyle="bold" textColor="#1D4ED8" gravity="center" />
-                </frame>
+            {/* 顶部极简导航 */}
+            <horizontal padding="22dp 18dp 16dp 8dp" gravity="center_vertical">
                 <vertical layout_weight="1">
-                    <text id="hdr_title" text="语音助理" textSize="24sp" textStyle="bold" textColor="#0B1324" />
-                    <text id="hdr_sub" text="Liquid Glass · 免 Root 双入口路由" textSize="11sp" textColor="#475569" marginTop="1dp" />
+                    <text id="hdr_title" text="Voice" textSize="25sp" textStyle="bold" textColor="#F1F5F9" />
+                    <text id="hdr_sub" text="ColorOS 免 Root 助理路由" textSize="11sp" textColor="#94A3B8" marginTop="1dp" />
                 </vertical>
-                <frame id="btn_theme" marginRight="8dp" clickable="true">
-                    <text id="btn_theme_text" text="🌙" textSize="15sp" padding="11dp 8dp" />
+                <frame id="btn_bg" marginRight="6dp" clickable="true">
+                    <text id="btn_bg_t" text="背景" textSize="12sp" textStyle="bold" textColor="#E2E8F0" padding="12dp 7dp" />
+                </frame>
+                <frame id="btn_theme" marginRight="6dp" clickable="true">
+                    <text id="btn_theme_t" text="浅色" textSize="12sp" textStyle="bold" textColor="#E2E8F0" padding="12dp 7dp" />
                 </frame>
                 <frame id="btn_refresh" clickable="true">
-                    <text id="btn_refresh_text" text="↻" textSize="16sp" textStyle="bold" textColor="#1E293B" padding="12dp 7dp" />
+                    <text id="btn_refresh_t" text="刷新" textSize="12sp" textStyle="bold" textColor="#E2E8F0" padding="12dp 7dp" />
                 </frame>
             </horizontal>
 
-            <scroll w="*" layout_weight="1" overScrollMode="never">
-                <vertical padding="15dp 4dp 15dp 36dp">
+            <scroll id="main_scroll" w="*" layout_weight="1" overScrollMode="never">
+                <vertical padding="16dp 6dp 16dp 38dp">
 
-                    {/* 卡片 1：主状态液态玻璃 Hero 大卡 (32dp 超大圆角) */}
-                    <vertical id="card_hero" w="*" padding="22dp" marginTop="4dp">
+                    {/* 卡片 1：主状态无框液态玻璃大卡 (32dp 超大圆角) */}
+                    <vertical id="card_hero" w="*" padding="22dp 20dp">
                         <horizontal gravity="center_vertical">
-                            <frame id="status_pill">
-                                <text id="status_pill_text" text="● 读取中..." textSize="12sp" textStyle="bold" textColor="#475569" padding="13dp 5dp" />
+                            <view id="status_dot" w="7dp" h="7dp" marginRight="8dp" />
+                            <text id="status_label" text="正在连接..." textSize="12sp" textStyle="bold" textColor="#CBD5E1" layout_weight="1" />
+                            <text id="status_meta" text="" textSize="11sp" textColor="#94A3B8" />
+                        </horizontal>
+
+                        <horizontal w="*" marginTop="14dp">
+                            <vertical id="summary_voice" layout_weight="1" marginRight="5dp" padding="14dp 11dp">
+                                <text id="sum_v_lbl" text="语音唤醒" textSize="10sp" textColor="#94A3B8" />
+                                <text id="sum_v_val" text="--" textSize="15sp" textStyle="bold" textColor="#F8FAFC" marginTop="2dp" />
+                            </vertical>
+                            <vertical id="summary_power" layout_weight="1" marginLeft="5dp" padding="14dp 11dp">
+                                <text id="sum_p_lbl" text="长按电源键" textSize="10sp" textColor="#94A3B8" />
+                                <text id="sum_p_val" text="--" textSize="15sp" textStyle="bold" textColor="#F8FAFC" marginTop="2dp" />
+                            </vertical>
+                        </horizontal>
+
+                        <text id="status_subline" text="默认数字助理：读取中" textSize="11sp" textColor="#94A3B8" marginTop="12dp" />
+
+                        <horizontal w="*" marginTop="15dp" gravity="center_vertical">
+                            <frame id="btn_toggle" layout_weight="1" marginRight="8dp" clickable="true">
+                                <text id="btn_toggle_t" text="启动转发" textSize="14sp" textStyle="bold" textColor="#F8FAFC" gravity="center" padding="0dp 13dp" />
                             </frame>
-                            <text id="status_meta" text="" textSize="11sp" textColor="#64748B" layout_weight="1" gravity="end" />
-                        </horizontal>
-
-                        <text id="status_headline" text="检测 Shizuku 与守护进程" textSize="20sp" textStyle="bold" textColor="#0B1324" marginTop="15dp" />
-
-                        {/* 双路由状态微玻璃药丸 */}
-                        <horizontal w="*" marginTop="12dp">
-                            <horizontal id="pill_route_voice" layout_weight="1" marginRight="5dp" padding="12dp 9dp" gravity="center_vertical">
-                                <text text="🎙" textSize="13sp" marginRight="6dp" />
-                                <vertical>
-                                    <text id="pill_rv_lbl" text="语音唤醒" textSize="10sp" textColor="#64748B" />
-                                    <text id="pill_rv_val" text="读取中" textSize="13sp" textStyle="bold" textColor="#0B1324" />
-                                </vertical>
-                            </horizontal>
-                            <horizontal id="pill_route_power" layout_weight="1" marginLeft="5dp" padding="12dp 9dp" gravity="center_vertical">
-                                <text text="🔘" textSize="13sp" marginRight="6dp" />
-                                <vertical>
-                                    <text id="pill_rp_lbl" text="长按电源键" textSize="10sp" textColor="#64748B" />
-                                    <text id="pill_rp_val" text="读取中" textSize="13sp" textStyle="bold" textColor="#0B1324" />
-                                </vertical>
-                            </horizontal>
-                        </horizontal>
-
-                        <text id="status_subline" text="默认数字助理：读取中..." textSize="11sp" textColor="#64748B" marginTop="10dp" />
-
-                        {/* 全圆角液态胶囊主操作按钮 */}
-                        <frame id="btn_toggle" w="*" marginTop="16dp" clickable="true">
-                            <text id="btn_toggle_text" text="启动双入口语音唤醒" textSize="15sp" textStyle="bold" textColor="#FFFFFF" gravity="center" padding="0dp 14dp" />
-                        </frame>
-
-                        <frame id="btn_restart" w="*" marginTop="10dp" clickable="true">
-                            <text id="btn_restart_text" text="重启后台守护进程" textSize="13sp" textStyle="bold" textColor="#1E293B" gravity="center" padding="0dp 11dp" />
-                        </frame>
-                    </vertical>
-
-                    {/* 卡片 2：🎙 语音唤醒目标 2x2 液态玻璃卡 */}
-                    <horizontal margin="10dp 22dp 6dp 8dp" gravity="center_vertical">
-                        <text id="sec_voice" text="🎙 喊“你好小布”唤起" textSize="13sp" textStyle="bold" textColor="#334155" layout_weight="1" />
-                        <frame id="btn_test_voice" clickable="true">
-                            <text id="btn_test_voice_t" text="测试语音" textSize="11sp" textStyle="bold" textColor="#1D4ED8" padding="12dp 5dp" />
-                        </frame>
-                    </horizontal>
-                    <vertical id="card_voice" w="*" padding="12dp">
-                        <horizontal w="*">
-                            <vertical id="v_chatgpt_session" layout_weight="1" marginRight="5dp" padding="15dp 14dp" clickable="true">
-                                <text id="v_chatgpt_session_t" text="ChatGPT 浮层" textSize="14sp" textStyle="bold" textColor="#0B1324" />
-                                <text id="v_chatgpt_session_s" text="息屏免解锁开麦" textSize="11sp" textColor="#64748B" marginTop="3dp" />
-                            </vertical>
-                            <vertical id="v_gemini_session" layout_weight="1" marginLeft="5dp" padding="15dp 14dp" clickable="true">
-                                <text id="v_gemini_session_t" text="Gemini 浮层" textSize="14sp" textStyle="bold" textColor="#0B1324" />
-                                <text id="v_gemini_session_s" text="息屏免解锁开麦" textSize="11sp" textColor="#64748B" marginTop="3dp" />
-                            </vertical>
-                        </horizontal>
-                        <horizontal w="*" marginTop="10dp">
-                            <vertical id="v_chatgpt_voice" layout_weight="1" marginRight="5dp" padding="15dp 14dp" clickable="true">
-                                <text id="v_chatgpt_voice_t" text="ChatGPT 全屏" textSize="14sp" textStyle="bold" textColor="#0B1324" />
-                                <text id="v_chatgpt_voice_s" text="/voice 全屏通话" textSize="11sp" textColor="#64748B" marginTop="3dp" />
-                            </vertical>
-                            <vertical id="v_off" layout_weight="1" marginLeft="5dp" padding="15dp 14dp" clickable="true">
-                                <text id="v_off_t" text="原厂小布" textSize="14sp" textStyle="bold" textColor="#0B1324" />
-                                <text id="v_off_s" text="不拦截语音唤醒" textSize="11sp" textColor="#64748B" marginTop="3dp" />
-                            </vertical>
-                        </horizontal>
-                    </vertical>
-
-                    {/* 卡片 3：🔘 长按电源键目标 2x2 液态玻璃卡 */}
-                    <horizontal margin="10dp 22dp 6dp 8dp" gravity="center_vertical">
-                        <text id="sec_power" text="🔘 长按电源键 0.5 秒唤起" textSize="13sp" textStyle="bold" textColor="#334155" layout_weight="1" />
-                        <frame id="btn_test_power" clickable="true">
-                            <text id="btn_test_power_t" text="测试电源键" textSize="11sp" textStyle="bold" textColor="#1D4ED8" padding="12dp 5dp" />
-                        </frame>
-                    </horizontal>
-                    <vertical id="card_power" w="*" padding="12dp">
-                        <horizontal w="*">
-                            <vertical id="p_chatgpt_session" layout_weight="1" marginRight="5dp" padding="15dp 14dp" clickable="true">
-                                <text id="p_chatgpt_session_t" text="ChatGPT 浮层" textSize="14sp" textStyle="bold" textColor="#0B1324" />
-                                <text id="p_chatgpt_session_s" text="息屏免解锁开麦" textSize="11sp" textColor="#64748B" marginTop="3dp" />
-                            </vertical>
-                            <vertical id="p_gemini_session" layout_weight="1" marginLeft="5dp" padding="15dp 14dp" clickable="true">
-                                <text id="p_gemini_session_t" text="Gemini 浮层" textSize="14sp" textStyle="bold" textColor="#0B1324" />
-                                <text id="p_gemini_session_s" text="息屏免解锁开麦" textSize="11sp" textColor="#64748B" marginTop="3dp" />
-                            </vertical>
-                        </horizontal>
-                        <horizontal w="*" marginTop="10dp">
-                            <vertical id="p_chatgpt_voice" layout_weight="1" marginRight="5dp" padding="15dp 14dp" clickable="true">
-                                <text id="p_chatgpt_voice_t" text="ChatGPT 全屏" textSize="14sp" textStyle="bold" textColor="#0B1324" />
-                                <text id="p_chatgpt_voice_s" text="/voice 全屏通话" textSize="11sp" textColor="#64748B" marginTop="3dp" />
-                            </vertical>
-                            <vertical id="p_off" layout_weight="1" marginLeft="5dp" padding="15dp 14dp" clickable="true">
-                                <text id="p_off_t" text="原厂小布" textSize="14sp" textStyle="bold" textColor="#0B1324" />
-                                <text id="p_off_s" text="不拦截电源键" textSize="11sp" textColor="#64748B" marginTop="3dp" />
-                            </vertical>
-                        </horizontal>
-                    </vertical>
-
-                    {/* 卡片 4：液态玻璃微调卡 */}
-                    <text id="sec_tuning" text="⏱ 音频交接微调" textSize="13sp" textStyle="bold" textColor="#334155" margin="10dp 22dp 0dp 8dp" />
-                    <vertical id="card_tuning" w="*" padding="22dp">
-                        <horizontal gravity="center_vertical">
-                            <text id="delay_title" text="麦克风交接延迟" textSize="15sp" textStyle="bold" textColor="#0B1324" layout_weight="1" />
-                            <frame id="delay_pill">
-                                <text id="delay_val_text" text="0.25s" textSize="13sp" textStyle="bold" textColor="#1D4ED8" padding="12dp 4dp" />
+                            <frame id="btn_restart" clickable="true">
+                                <text id="btn_restart_t" text="重启" textSize="13sp" textStyle="bold" textColor="#F8FAFC" padding="20dp 13dp" />
                             </frame>
                         </horizontal>
-                        <text id="delay_desc" text="掐断小布后等待多久拉起 AI。若偶发未收音，向右轻推至 0.35s" textSize="11sp" textColor="#64748B" marginTop="4dp" />
-                        <seekbar id="sb_delay" max="10" progress="3" marginTop="14dp" paddingLeft="8dp" paddingRight="8dp" />
+                    </vertical>
+
+                    {/* 卡片 2：语音唤醒目标（同心圆角 32dp 外卡 + 20dp 内卡） */}
+                    <horizontal margin="8dp 18dp 4dp 8dp" gravity="center_vertical">
+                        <text id="sec_voice" text="语音唤醒 · 你好小布" textSize="12sp" textStyle="bold" textColor="#94A3B8" layout_weight="1" />
+                        <text id="btn_test_voice" text="测试" textSize="12sp" textStyle="bold" textColor="#F1F5F9" padding="8dp 2dp" clickable="true" />
+                    </horizontal>
+                    <vertical id="card_voice" w="*" padding="10dp">
+                        <horizontal w="*">
+                            <vertical id="v_chatgpt_session" layout_weight="1" marginRight="5dp" padding="16dp 14dp" clickable="true">
+                                <horizontal gravity="center_vertical">
+                                    <text id="v_chatgpt_session_t" text="ChatGPT 浮层" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
+                                    <view id="v_chatgpt_session_dot" w="6dp" h="6dp" visibility="invisible" />
+                                </horizontal>
+                                <text id="v_chatgpt_session_s" text="锁屏直接开麦" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
+                            </vertical>
+                            <vertical id="v_gemini_session" layout_weight="1" marginLeft="5dp" padding="16dp 14dp" clickable="true">
+                                <horizontal gravity="center_vertical">
+                                    <text id="v_gemini_session_t" text="Gemini 浮层" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
+                                    <view id="v_gemini_session_dot" w="6dp" h="6dp" visibility="invisible" />
+                                </horizontal>
+                                <text id="v_gemini_session_s" text="锁屏直接开麦" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
+                            </vertical>
+                        </horizontal>
+                        <horizontal w="*" marginTop="8dp">
+                            <vertical id="v_chatgpt_voice" layout_weight="1" marginRight="5dp" padding="16dp 14dp" clickable="true">
+                                <horizontal gravity="center_vertical">
+                                    <text id="v_chatgpt_voice_t" text="ChatGPT 全屏" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
+                                    <view id="v_chatgpt_voice_dot" w="6dp" h="6dp" visibility="invisible" />
+                                </horizontal>
+                                <text id="v_chatgpt_voice_s" text="官方 /voice 页" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
+                            </vertical>
+                            <vertical id="v_off" layout_weight="1" marginLeft="5dp" padding="16dp 14dp" clickable="true">
+                                <horizontal gravity="center_vertical">
+                                    <text id="v_off_t" text="原厂小布" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
+                                    <view id="v_off_dot" w="6dp" h="6dp" visibility="invisible" />
+                                </horizontal>
+                                <text id="v_off_s" text="保持默认不拦截" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
+                            </vertical>
+                        </horizontal>
+                    </vertical>
+
+                    {/* 卡片 3：长按电源键目标 */}
+                    <horizontal margin="8dp 18dp 4dp 8dp" gravity="center_vertical">
+                        <text id="sec_power" text="长按电源键 · 0.5 秒" textSize="12sp" textStyle="bold" textColor="#94A3B8" layout_weight="1" />
+                        <text id="btn_test_power" text="测试" textSize="12sp" textStyle="bold" textColor="#F1F5F9" padding="8dp 2dp" clickable="true" />
+                    </horizontal>
+                    <vertical id="card_power" w="*" padding="10dp">
+                        <horizontal w="*">
+                            <vertical id="p_chatgpt_session" layout_weight="1" marginRight="5dp" padding="16dp 14dp" clickable="true">
+                                <horizontal gravity="center_vertical">
+                                    <text id="p_chatgpt_session_t" text="ChatGPT 浮层" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
+                                    <view id="p_chatgpt_session_dot" w="6dp" h="6dp" visibility="invisible" />
+                                </horizontal>
+                                <text id="p_chatgpt_session_s" text="锁屏直接开麦" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
+                            </vertical>
+                            <vertical id="p_gemini_session" layout_weight="1" marginLeft="5dp" padding="16dp 14dp" clickable="true">
+                                <horizontal gravity="center_vertical">
+                                    <text id="p_gemini_session_t" text="Gemini 浮层" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
+                                    <view id="p_gemini_session_dot" w="6dp" h="6dp" visibility="invisible" />
+                                </horizontal>
+                                <text id="p_gemini_session_s" text="锁屏直接开麦" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
+                            </vertical>
+                        </horizontal>
+                        <horizontal w="*" marginTop="8dp">
+                            <vertical id="p_chatgpt_voice" layout_weight="1" marginRight="5dp" padding="16dp 14dp" clickable="true">
+                                <horizontal gravity="center_vertical">
+                                    <text id="p_chatgpt_voice_t" text="ChatGPT 全屏" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
+                                    <view id="p_chatgpt_voice_dot" w="6dp" h="6dp" visibility="invisible" />
+                                </horizontal>
+                                <text id="p_chatgpt_voice_s" text="官方 /voice 页" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
+                            </vertical>
+                            <vertical id="p_off" layout_weight="1" marginLeft="5dp" padding="16dp 14dp" clickable="true">
+                                <horizontal gravity="center_vertical">
+                                    <text id="p_off_t" text="原厂小布" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
+                                    <view id="p_off_dot" w="6dp" h="6dp" visibility="invisible" />
+                                </horizontal>
+                                <text id="p_off_s" text="保持默认不拦截" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
+                            </vertical>
+                        </horizontal>
+                    </vertical>
+
+                    {/* 卡片 4：音频交接微调 */}
+                    <text id="sec_tuning" text="麦克风交接延迟" textSize="12sp" textStyle="bold" textColor="#94A3B8" margin="8dp 18dp 0dp 8dp" />
+                    <vertical id="card_tuning" w="*" padding="22dp 18dp">
+                        <horizontal gravity="center_vertical">
+                            <text id="delay_desc" text="掐断小布后等待多久拉起 AI" textSize="12sp" textColor="#94A3B8" layout_weight="1" />
+                            <text id="delay_val_text" text="0.25s" textSize="15sp" textStyle="bold" textColor="#F8FAFC" />
+                        </horizontal>
+                        <seekbar id="sb_delay" w="*" h="28dp" max="10" progress="3" marginTop="10dp" paddingLeft="8dp" paddingRight="8dp" />
                         <horizontal w="*" marginTop="4dp">
-                            <text id="lbl_fast" text="0.10s 极速" textSize="10sp" textColor="#64748B" layout_weight="1" />
-                            <text id="lbl_mid" text="0.25s 推荐" textSize="10sp" textColor="#475569" layout_weight="1" gravity="center" />
-                            <text id="lbl_safe" text="0.60s 稳妥" textSize="10sp" textColor="#64748B" layout_weight="1" gravity="end" />
+                            <text id="lbl_fast" text="0.10s" textSize="10sp" textColor="#94A3B8" layout_weight="1" />
+                            <text id="lbl_mid" text="0.25s" textSize="10sp" textColor="#CBD5E1" layout_weight="1" gravity="center" />
+                            <text id="lbl_safe" text="0.60s" textSize="10sp" textColor="#94A3B8" layout_weight="1" gravity="end" />
                         </horizontal>
                     </vertical>
 
-                    {/* 卡片 5：黑曜石液态玻璃日志终端 */}
-                    <horizontal margin="10dp 22dp 6dp 8dp" gravity="center_vertical">
-                        <text id="sec_log" text="运行日志" textSize="13sp" textStyle="bold" textColor="#334155" layout_weight="1" />
-                        <frame id="btn_copy_log" clickable="true">
-                            <text id="btn_copy_log_t" text="复制日志" textSize="11sp" textStyle="bold" textColor="#1D4ED8" padding="12dp 5dp" />
-                        </frame>
+                    {/* 卡片 5：高通透无框日志卡 */}
+                    <horizontal margin="8dp 18dp 4dp 8dp" gravity="center_vertical">
+                        <text id="sec_log" text="运行日志" textSize="12sp" textStyle="bold" textColor="#94A3B8" layout_weight="1" />
+                        <text id="btn_copy_log" text="复制" textSize="12sp" textStyle="bold" textColor="#F1F5F9" padding="8dp 2dp" clickable="true" />
                     </horizontal>
                     <vertical id="card_log" w="*" padding="18dp">
-                        <horizontal gravity="center_vertical" marginBottom="10dp">
-                            <view id="dot_r" w="9dp" h="9dp" marginRight="6dp" />
-                            <view id="dot_y" w="9dp" h="9dp" marginRight="6dp" />
-                            <view id="dot_g" w="9dp" h="9dp" marginRight="10dp" />
-                            <text text="LIVE DAEMON STREAM" textSize="10sp" textStyle="bold" textColor="#94A3B8" />
-                        </horizontal>
-                        <text id="log_view" text="正在拉取日志..." textSize="11sp" typeface="monospace" textColor="#A7F3D0" lineSpacingExtra="3dp" />
+                        <text id="log_view" text="读取中..." textSize="11sp" typeface="monospace" textColor="#CBD5E1" lineSpacingExtra="4dp" />
                     </vertical>
 
-                    <text id="footer_tip" text="重启手机后：先打开 Shizuku，再点顶部一键启动即可恢复" textSize="11sp" textColor="#64748B" gravity="center" marginTop="18dp" />
+                    <text id="footer_tip" text="点右上角「背景」可选手机照片作折射壁纸" textSize="11sp" textColor="#94A3B8" gravity="center" marginTop="18dp" />
                 </vertical>
             </scroll>
         </vertical>
     </frame>
 );
 
-// ---------- 主题状态与持久偏好 ----------
-const lgStore = storages.create("liquid_glass_voice_ui");
-let isDarkTheme = lgStore.get("darkMode", false);
-let auroraAnimators = [];
+// ---------- 持久化偏好 ----------
+const lgStore = storages.create("true_optical_glass_ui");
+let isDarkTheme = lgStore.get("darkMode", true);
+let customBgPath = lgStore.get("bgPath", "");
+let bgBlurLevel = lgStore.get("bgBlur", 1); // 0=清晰原图, 1=轻柔焦, 2=深柔焦
 
-function startAuroraDrift() {
-    stopAuroraDrift();
-    const specs = [
-        [ui.blob_1, "translationX", -28, 36, 9500],
-        [ui.blob_1, "translationY", -20, 26, 11000],
-        [ui.blob_2, "translationX", 24, -34, 10500],
-        [ui.blob_2, "translationY", -25, 30, 8800],
-        [ui.blob_3, "translationX", -22, 32, 12000],
-        [ui.blob_4, "translationY", 28, -28, 9800],
-        [ui.blob_5, "translationX", 30, -24, 11500]
-    ];
-    for (let i = 0; i < specs.length; i++) {
+const getDark = () => isDarkTheme;
+const getHasBg = () => !!(customBgPath && files.exists(customBgPath));
+
+function setDotColor(view, hex) {
+    const d = new LGGradient();
+    d.setShape(LGGradient.OVAL);
+    d.setColor(LGColor.parseColor(hex));
+    view.setBackground(d);
+}
+
+// 绑定真·无边框物理光学液态玻璃（同心圆角：主卡 32dp / 磁贴 20dp / 胶囊 99dp）
+ui.root_frame.setBackground(makeBackdropDrawable(getDark));
+ui.card_hero.setBackground(makeTrueLiquidGlass(ui.card_hero, 32, 1.0, getDark, getHasBg));
+ui.card_voice.setBackground(makeTrueLiquidGlass(ui.card_voice, 32, 1.0, getDark, getHasBg));
+ui.card_power.setBackground(makeTrueLiquidGlass(ui.card_power, 32, 1.0, getDark, getHasBg));
+ui.card_tuning.setBackground(makeTrueLiquidGlass(ui.card_tuning, 32, 1.0, getDark, getHasBg));
+ui.card_log.setBackground(makeTrueLiquidGlass(ui.card_log, 30, 1.0, getDark, getHasBg));
+
+ui.btn_bg.setBackground(makeTrueLiquidGlass(ui.btn_bg, 99, 1.0, getDark, getHasBg));
+ui.btn_theme.setBackground(makeTrueLiquidGlass(ui.btn_theme, 99, 1.0, getDark, getHasBg));
+ui.btn_refresh.setBackground(makeTrueLiquidGlass(ui.btn_refresh, 99, 1.0, getDark, getHasBg));
+ui.btn_restart.setBackground(makeTrueLiquidGlass(ui.btn_restart, 99, 1.0, getDark, getHasBg));
+ui.summary_voice.setBackground(makeTrueLiquidGlass(ui.summary_voice, 18, 0.0, getDark, getHasBg));
+ui.summary_power.setBackground(makeTrueLiquidGlass(ui.summary_power, 18, 0.0, getDark, getHasBg));
+
+// 为 8 个磁贴预先绑定「未选中轻玻璃」与「选中聚焦亮玻璃」两套光学实例（完全玻璃态，无实心黑/白块！）
+const tileIds = [
+    "v_chatgpt_session", "v_gemini_session", "v_chatgpt_voice", "v_off",
+    "p_chatgpt_session", "p_gemini_session", "p_chatgpt_voice", "p_off"
+];
+const tileGlassOff = {};
+const tileGlassOn = {};
+tileIds.forEach(id => {
+    const v = ui[id];
+    tileGlassOff[id] = makeTrueLiquidGlass(v, 20, 0.0, getDark, getHasBg);
+    tileGlassOn[id] = makeTrueLiquidGlass(v, 20, 2.0, getDark, getHasBg);
+});
+const toggleGlassIdle = makeTrueLiquidGlass(ui.btn_toggle, 99, 2.0, getDark, getHasBg);
+const toggleGlassActive = makeTrueLiquidGlass(ui.btn_toggle, 99, 3.0, getDark, getHasBg);
+
+// 滚动时实时重绘所有光学玻璃，让壁纸折射画面跟手流动
+try {
+    ui.main_scroll.setOnScrollChangeListener(new android.view.View.OnScrollChangeListener({
+        onScrollChange: function () {
+            if (getHasBg()) invalidateAllOptical();
+        }
+    }));
+} catch (e) {}
+
+function invalidateAllOptical() {
+    for (let i = 0; i < liveOpticalDrawables.length; i++) {
+        liveOpticalDrawables[i].invalidateSelf();
+    }
+}
+
+// ---------- 自定义壁纸加载 + 折射纹理生成 ----------
+function applyBackgroundImage() {
+    const hasBg = getHasBg();
+    if (!hasBg) {
+        sharedBgShader = null;
+        ui.bg_image.setVisibility(LGView.GONE);
+        ui.bg_scrim.setVisibility(LGView.GONE);
+        invalidateAllOptical();
+        return;
+    }
+
+    threads.start(function () {
         try {
-            const s = specs[i];
-            const anim = LGObjectAnimator.ofFloat(s[0], s[1], toFloatArray([dpf(s[2]), dpf(s[3])]));
-            anim.setDuration(s[4]);
-            anim.setRepeatCount(LGValueAnimator.INFINITE);
-            anim.setRepeatMode(LGValueAnimator.REVERSE);
-            anim.setInterpolator(new LGAccelerateDecelerate());
-            anim.start();
-            auroraAnimators.push(anim);
+            const opts = new LGBitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            LGBitmapFactory.decodeFile(customBgPath, opts);
+            const maxDim = Math.max(opts.outWidth, opts.outHeight);
+            opts.inJustDecodeBounds = false;
+            opts.inSampleSize = maxDim > 1600 ? Math.ceil(maxDim / 1400) : 1;
+            const bmp = LGBitmapFactory.decodeFile(customBgPath, opts);
+
+            if (!bmp) {
+                ui.run(() => {
+                    sharedBgShader = null;
+                    ui.bg_image.setVisibility(LGView.GONE);
+                    ui.bg_scrim.setVisibility(LGView.GONE);
+                });
+                return;
+            }
+
+            const sw = ui.root_frame.getWidth() > 0 ? ui.root_frame.getWidth() : LG_DM.widthPixels;
+            const sh = ui.root_frame.getHeight() > 0 ? ui.root_frame.getHeight() : LG_DM.heightPixels;
+            sharedBgShader = buildRefractBgShader(bmp, sw, sh, bgBlurLevel);
+
+            ui.run(function () {
+                ui.bg_image.setImageBitmap(bmp);
+                ui.bg_image.setVisibility(LGView.VISIBLE);
+                ui.bg_scrim.setVisibility(LGView.VISIBLE);
+                applyBgBlurAndScrim();
+                invalidateAllOptical();
+            });
         } catch (e) {}
+    });
+}
+
+function applyBgBlurAndScrim() {
+    if (!getHasBg()) return;
+    try {
+        if (LGBuild.VERSION.SDK_INT >= 31) {
+            if (bgBlurLevel === 0) {
+                ui.bg_image.setRenderEffect(null);
+            } else {
+                const rad = bgBlurLevel === 1 ? 14.0 : 42.0;
+                ui.bg_image.setRenderEffect(
+                    android.graphics.RenderEffect.createBlurEffect(rad, rad, LGShader.TileMode.CLAMP)
+                );
+            }
+        }
+    } catch (e) {}
+    const scrimHex = isDarkTheme ? "#28080B12" : "#1CEFF3F8";
+    ui.bg_scrim.setBackgroundColor(LGColor.parseColor(scrimHex));
+}
+
+ui.emitter.on("activity_result", function (reqCode, resCode, data) {
+    if (reqCode !== REQ_PICK_BG) return;
+    if (resCode !== android.app.Activity.RESULT_OK || !data || !data.getData()) return;
+    const uri = data.getData();
+    toast("正在生成光学折射壁纸...");
+    threads.start(function () {
+        try {
+            const resolver = context.getContentResolver();
+            const bOpts = new LGBitmapFactory.Options();
+            bOpts.inJustDecodeBounds = true;
+            let is1 = resolver.openInputStream(uri);
+            LGBitmapFactory.decodeStream(is1, null, bOpts);
+            is1.close();
+
+            const maxDim = Math.max(bOpts.outWidth, bOpts.outHeight);
+            const dOpts = new LGBitmapFactory.Options();
+            dOpts.inSampleSize = maxDim > 1800 ? Math.ceil(maxDim / 1500) : 1;
+            let is2 = resolver.openInputStream(uri);
+            const bmp = LGBitmapFactory.decodeStream(is2, null, dOpts);
+            is2.close();
+
+            if (!bmp) {
+                ui.run(() => toast("图片读取失败，请换一张重试"));
+                return;
+            }
+            files.ensureDir(BG_CACHE_PATH);
+            const fos = new java.io.FileOutputStream(BG_CACHE_PATH);
+            bmp.compress(LGBitmap.CompressFormat.JPEG, 92, fos);
+            fos.flush();
+            fos.close();
+
+            customBgPath = BG_CACHE_PATH;
+            lgStore.put("bgPath", customBgPath);
+            ui.run(function () {
+                applyBackgroundImage();
+                applyTextTheme();
+                renderUi();
+                toast("已应用自定义折射壁纸");
+            });
+        } catch (e) {
+            ui.run(() => toast("设置壁纸失败：" + e));
+        }
+    });
+});
+
+function openGalleryPicker() {
+    try {
+        const intent = new LGIntent(LGIntent.ACTION_PICK);
+        intent.setType("image/*");
+        activity.startActivityForResult(intent, REQ_PICK_BG);
+    } catch (e) {
+        try {
+            const intent = new LGIntent(LGIntent.ACTION_GET_CONTENT);
+            intent.setType("image/*");
+            intent.addCategory(LGIntent.CATEGORY_OPENABLE);
+            activity.startActivityForResult(intent, REQ_PICK_BG);
+        } catch (e2) {
+            toast("无法打开相册：" + e2);
+        }
     }
 }
 
-function stopAuroraDrift() {
-    for (let i = 0; i < auroraAnimators.length; i++) {
-        try { auroraAnimators[i].cancel(); } catch (e) {}
-    }
-    auroraAnimators = [];
+function showBackgroundMenu() {
+    const blurNames = ["清晰原图", "轻柔焦 (推荐)", "深柔焦"];
+    const items = [
+        "从手机相册选择背景图片",
+        "背景柔焦程度：当前「" + blurNames[bgBlurLevel] + "」",
+        "恢复默认纯净单色背景"
+    ];
+    dialogs.select("自定义液态玻璃背景", items).then(idx => {
+        if (idx === 0) {
+            openGalleryPicker();
+        } else if (idx === 1) {
+            bgBlurLevel = (bgBlurLevel + 1) % 3;
+            lgStore.put("bgBlur", bgBlurLevel);
+            applyBackgroundImage();
+            toast("已切换：" + blurNames[bgBlurLevel]);
+        } else if (idx === 2) {
+            customBgPath = "";
+            lgStore.put("bgPath", "");
+            applyBackgroundImage();
+            applyTextTheme();
+            renderUi();
+            toast("已恢复纯净单色背景");
+        }
+    });
 }
 
-function applyTheme() {
+// ---------- 光学焦散微呼吸时钟 ----------
+function startOpticalClock() {
+    if (!HAS_AGSL) return;
+    stopOpticalClock();
+    try {
+        lgAnimator = LGValueAnimator.ofFloat(0.0, 628.3185);
+        lgAnimator.setDuration(200000);
+        lgAnimator.setRepeatCount(LGValueAnimator.INFINITE);
+        lgAnimator.setInterpolator(new LGLinearInterp());
+        let lastFrame = 0;
+        lgAnimator.addUpdateListener(new LGValueAnimator.AnimatorUpdateListener({
+            onAnimationUpdate: function (anim) {
+                const now = java.lang.System.currentTimeMillis();
+                if (now - lastFrame < 33) return;
+                lastFrame = now;
+                lgClock = anim.getAnimatedValue();
+                invalidateAllOptical();
+            }
+        }));
+        lgAnimator.start();
+    } catch (e) {}
+}
+
+function stopOpticalClock() {
+    try {
+        if (lgAnimator) {
+            lgAnimator.cancel();
+            lgAnimator = null;
+        }
+    } catch (e) {}
+}
+
+ui.emitter.on("destroy", stopOpticalClock);
+events.on("exit", stopOpticalClock);
+
+function applyTextTheme() {
     const dark = isDarkTheme;
+    const hasBg = getHasBg();
 
-    // 1. 状态栏与极光幕墙
-    ui.statusBarColor(dark ? "#091022" : "#DCE8FC");
+    ui.statusBarColor(dark ? "#090B10" : "#DFE5EE");
     try {
         const decor = activity.getWindow().getDecorView();
         let vis = decor.getSystemUiVisibility();
-        if (dark) {
-            vis = vis & ~LGView.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-        } else {
-            vis = vis | LGView.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-        }
+        vis = dark ? (vis & ~LGView.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR) : (vis | LGView.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
         decor.setSystemUiVisibility(vis);
     } catch (e) {}
 
-    ui.root_frame.setBackground(new LGGradient(
-        LGGradient.Orientation.TL_BR,
-        toIntColors(dark
-            ? ["#070D1D", "#0E1730", "#13102B"]
-            : ["#D8E8FF", "#EDF3FD", "#E6DFFC"])
-    ));
+    const tPrimary = LGColor.parseColor(dark ? "#F8FAFC" : "#0F172A");
+    const tSecond = LGColor.parseColor(dark ? (hasBg ? "#E2E8F0" : "#CBD5E1") : "#334155");
+    const tMuted = LGColor.parseColor(dark ? (hasBg ? "#CBD5E1" : "#94A3B8") : "#475569");
+    const tLog = LGColor.parseColor(dark ? "#E2E8F0" : "#1E293B");
 
-    // 饱满极光色球（浅色晶透、深色霓虹极夜）
-    ui.blob_1.setBackground(makeAuroraBlob(dark ? "#B02563EB" : "#B83B82F6", "#003B82F6", 205));
-    ui.blob_2.setBackground(makeAuroraBlob(dark ? "#A0059669" : "#A810B981", "#0010B981", 195));
-    ui.blob_3.setBackground(makeAuroraBlob(dark ? "#A57C3AED" : "#A08B5CF6", "#008B5CF6", 215));
-    ui.blob_4.setBackground(makeAuroraBlob(dark ? "#A00891B2" : "#A506B6D4", "#0006B6D4", 195));
-    ui.blob_5.setBackground(makeAuroraBlob(dark ? "#85DB2777" : "#80F472B6", "#00F472B6", 180));
+    ui.btn_bg_t.setTextColor(tSecond);
+    ui.btn_theme_t.setText(dark ? "浅色" : "深色");
+    ui.btn_theme_t.setTextColor(tSecond);
+    ui.btn_refresh_t.setTextColor(tSecond);
+    ui.hdr_title.setTextColor(tPrimary);
+    ui.hdr_sub.setTextColor(tMuted);
+    ui.status_label.setTextColor(tSecond);
+    ui.status_meta.setTextColor(tMuted);
+    ui.sum_v_lbl.setTextColor(tMuted);
+    ui.sum_p_lbl.setTextColor(tMuted);
+    ui.sum_v_val.setTextColor(tPrimary);
+    ui.sum_p_val.setTextColor(tPrimary);
+    ui.status_subline.setTextColor(tMuted);
+    ui.btn_restart_t.setTextColor(tPrimary);
 
-    try {
-        if (LGBuild.VERSION.SDK_INT >= 31) {
-            const blur = android.graphics.RenderEffect.createBlurEffect(
-                110.0, 110.0, LGShader.TileMode.CLAMP
-            );
-            ui.aurora_layer.setRenderEffect(blur);
-        }
-    } catch (e) {}
+    ui.sec_voice.setTextColor(tSecond);
+    ui.sec_power.setTextColor(tSecond);
+    ui.sec_tuning.setTextColor(tSecond);
+    ui.sec_log.setTextColor(tSecond);
+    ui.btn_test_voice.setTextColor(tPrimary);
+    ui.btn_test_power.setTextColor(tPrimary);
+    ui.btn_copy_log.setTextColor(tPrimary);
 
-    // 2. 光学液态玻璃主卡片（32dp 超大圆角 + 彩虹折光边）
-    const mainGlass = () => makeOpticalGlass(dark ? {
-        radius: 32,
-        body: ["#38FFFFFF", "#1EFFFFFF", "#2BFFFFFF"],
-        rim: ["#78FFFFFF", "#6838BDF8", "#30FFFFFF", "#60A78BFA", "#78FFFFFF"],
-        glossTop: "#36FFFFFF",
-        glossMid: "#0EFFFFFF",
-        hotspot: "#28FFFFFF",
-        caustic: "#22FFFFFF",
-        stroke: 1.35,
-        shadowPad: 2,
-        shadow: "#2A000000"
-    } : {
-        radius: 32,
-        body: ["#A2FFFFFF", "#62FFFFFF", "#80FFFFFF"],
-        rim: ["#FAFFFFFF", "#C893C5FD", "#80FFFFFF", "#B8C4B5FD", "#FAFFFFFF"],
-        glossTop: "#85FFFFFF",
-        glossMid: "#1EFFFFFF",
-        hotspot: "#52FFFFFF",
-        caustic: "#50FFFFFF",
-        stroke: 1.45,
-        shadowPad: 2,
-        shadow: "#142563EB"
-    });
+    ui.delay_desc.setTextColor(tMuted);
+    ui.delay_val_text.setTextColor(tPrimary);
+    ui.lbl_fast.setTextColor(tMuted);
+    ui.lbl_mid.setTextColor(tSecond);
+    ui.lbl_safe.setTextColor(tMuted);
+    ui.log_view.setTextColor(tLog);
+    ui.footer_tip.setTextColor(tMuted);
 
-    ui.card_hero.setBackground(mainGlass());
-    ui.card_voice.setBackground(mainGlass());
-    ui.card_power.setBackground(mainGlass());
-    ui.card_tuning.setBackground(mainGlass());
-
-    // 3. 黑曜石液态玻璃日志终端（30dp 超大圆角）
-    ui.card_log.setBackground(makeOpticalGlass({
-        radius: 30,
-        body: dark ? ["#96060B18", "#780B1327", "#880F172A"] : ["#C60B1324", "#A8162036", "#BC0F172A"],
-        rim: ["#66FFFFFF", "#6038BDF8", "#30FFFFFF", "#58A78BFA", "#66FFFFFF"],
-        glossTop: "#2AFFFFFF",
-        glossMid: "#0AFFFFFF",
-        hotspot: "#1CFFFFFF",
-        caustic: "#1E38BDF8",
-        stroke: 1.25
-    }));
-
-    // 终端三色玻璃圆点
-    const mkDot = (hex) => {
-        const d = new LGGradient();
-        d.setShape(LGGradient.OVAL);
-        d.setColor(LGColor.parseColor(hex));
-        return d;
-    };
-    ui.dot_r.setBackground(mkDot("#FB7185"));
-    ui.dot_y.setBackground(mkDot("#FBBF24"));
-    ui.dot_g.setBackground(mkDot("#34D399"));
-
-    // 4. 顶部玻璃徽章与按钮胶囊
-    const pillGlass = () => makeOpticalGlass(dark ? {
-        radius: 99,
-        body: ["#40FFFFFF", "#22FFFFFF", "#30FFFFFF"],
-        rim: ["#80FFFFFF", "#6638BDF8", "#36FFFFFF", "#60A78BFA", "#80FFFFFF"],
-        glossTop: "#3EFFFFFF",
-        caustic: "#20FFFFFF",
-        stroke: 1.2
-    } : {
-        radius: 99,
-        body: ["#B8FFFFFF", "#78FFFFFF", "#98FFFFFF"],
-        rim: ["#FAFFFFFF", "#C093C5FD", "#8CFFFFFF", "#B0C4B5FD", "#FAFFFFFF"],
-        glossTop: "#8EFFFFFF",
-        caustic: "#48FFFFFF",
-        stroke: 1.3
-    });
-
-    ui.brand_badge.setBackground(makeOpticalGlass(dark ? {
-        radius: 16,
-        body: ["#4838BDF8", "#306366F1", "#388B5CF6"],
-        rim: ["#99FFFFFF", "#8838BDF8", "#44FFFFFF", "#88A78BFA", "#99FFFFFF"],
-        glossTop: "#44FFFFFF",
-        stroke: 1.3
-    } : {
-        radius: 16,
-        body: ["#CCDBEAFE", "#96E0F2FE", "#B8EDE9FE"],
-        rim: ["#FAFFFFFF", "#CC60A5FA", "#A6FFFFFF", "#B8A78BFA", "#FAFFFFFF"],
-        glossTop: "#8CFFFFFF",
-        stroke: 1.3
-    }));
-
-    ui.btn_theme.setBackground(pillGlass());
-    ui.btn_refresh.setBackground(pillGlass());
-    ui.btn_restart.setBackground(pillGlass());
-    ui.btn_copy_log.setBackground(pillGlass());
-
-    const bluePill = () => makeOpticalGlass(dark ? {
-        radius: 99,
-        body: ["#4C3B82F6", "#302563EB", "#400EA5E9"],
-        rim: ["#8893C5FD", "#6638BDF8", "#44FFFFFF", "#66818CF8", "#8893C5FD"],
-        glossTop: "#36FFFFFF",
-        stroke: 1.15
-    } : {
-        radius: 99,
-        body: ["#CCDBEAFE", "#94EFF6FF", "#B8E0F2FE"],
-        rim: ["#F2FFFFFF", "#CC60A5FA", "#99FFFFFF", "#B893C5FD", "#F2FFFFFF"],
-        glossTop: "#7AFFFFFF",
-        stroke: 1.15
-    });
-    ui.btn_test_voice.setBackground(bluePill());
-    ui.btn_test_power.setBackground(bluePill());
-    ui.delay_pill.setBackground(bluePill());
-
-    // 主卡内部双路由微玻璃药丸
-    const subPill = () => makeOpticalGlass(dark ? {
-        radius: 20,
-        body: ["#28FFFFFF", "#16FFFFFF", "#22FFFFFF"],
-        rim: ["#58FFFFFF", "#4838BDF8", "#22FFFFFF", "#44A78BFA", "#58FFFFFF"],
-        glossTop: "#26FFFFFF",
-        caustic: "#16FFFFFF",
-        stroke: 1.1
-    } : {
-        radius: 20,
-        body: ["#88FFFFFF", "#50FFFFFF", "#6EFFFFFF"],
-        rim: ["#F0FFFFFF", "#A893C5FD", "#70FFFFFF", "#9EC4B5FD", "#F0FFFFFF"],
-        glossTop: "#70FFFFFF",
-        caustic: "#3AFFFFFF",
-        stroke: 1.15
-    });
-    ui.pill_route_voice.setBackground(subPill());
-    ui.pill_route_power.setBackground(subPill());
-
-    // 5. 文字配色同步
-    const primary = LGColor.parseColor(dark ? "#F8FAFC" : "#0B1324");
-    const secondary = LGColor.parseColor(dark ? "#94A3B8" : "#475569");
-    const muted = LGColor.parseColor(dark ? "#94A3B8" : "#64748B");
-    const accent = LGColor.parseColor(dark ? "#7DD3FC" : "#1D4ED8");
-
-    ui.btn_theme_text.setText(dark ? "☀️" : "🌙");
-    ui.brand_icon.setTextColor(accent);
-    ui.hdr_title.setTextColor(primary);
-    ui.hdr_sub.setTextColor(secondary);
-    ui.btn_refresh_text.setTextColor(primary);
-    ui.status_headline.setTextColor(primary);
-    ui.status_meta.setTextColor(muted);
-    ui.status_subline.setTextColor(muted);
-    ui.pill_rv_lbl.setTextColor(muted);
-    ui.pill_rp_lbl.setTextColor(muted);
-    ui.pill_rv_val.setTextColor(primary);
-    ui.pill_rp_val.setTextColor(primary);
-    ui.btn_restart_text.setTextColor(primary);
-    ui.sec_voice.setTextColor(secondary);
-    ui.sec_power.setTextColor(secondary);
-    ui.sec_tuning.setTextColor(secondary);
-    ui.sec_log.setTextColor(secondary);
-    ui.btn_test_voice_t.setTextColor(accent);
-    ui.btn_test_power_t.setTextColor(accent);
-    ui.btn_copy_log_t.setTextColor(accent);
-    ui.delay_title.setTextColor(primary);
-    ui.delay_val_text.setTextColor(accent);
-    ui.delay_desc.setTextColor(muted);
-    ui.lbl_fast.setTextColor(muted);
-    ui.lbl_mid.setTextColor(secondary);
-    ui.lbl_safe.setTextColor(muted);
-    ui.footer_tip.setTextColor(muted);
-
-    [
-        ui.v_chatgpt_session_s, ui.v_gemini_session_s, ui.v_chatgpt_voice_s, ui.v_off_s,
-        ui.p_chatgpt_session_s, ui.p_gemini_session_s, ui.p_chatgpt_voice_s, ui.p_off_s
-    ].forEach(v => v.setTextColor(muted));
-
-    // 6. 液态玻璃 SeekBar 换肤
-    styleLiquidSeekBar(ui.sb_delay, dark);
+    styleMinimalSeekBar(ui.sb_delay, dark);
+    applyBgBlurAndScrim();
+    invalidateAllOptical();
 }
 
-// 绑定弹性微交互
 [
-    ui.btn_theme, ui.btn_refresh, ui.btn_toggle, ui.btn_restart,
+    ui.btn_bg, ui.btn_theme, ui.btn_refresh, ui.btn_toggle, ui.btn_restart,
     ui.btn_test_voice, ui.btn_test_power, ui.btn_copy_log,
     ui.v_chatgpt_session, ui.v_gemini_session, ui.v_chatgpt_voice, ui.v_off,
     ui.p_chatgpt_session, ui.p_gemini_session, ui.p_chatgpt_voice, ui.p_off
-].forEach(attachLiquidSpring);
+].forEach(attachSubtleTouch);
 
-applyTheme();
-startAuroraDrift();
+applyBackgroundImage();
+applyTextTheme();
+startOpticalClock();
 
-// 退出时干净释放动画
-ui.emitter.on("destroy", stopAuroraDrift);
-events.on("exit", stopAuroraDrift);
-
-// ---------- 状态与 Shizuku 通信 ----------
+// ---------- 状态与 Shizuku ----------
 let state = {
     running: false,
     pid: "",
@@ -715,7 +901,7 @@ function runShizuku(cmd) {
             if (res && res.error && String(res.error).trim()) return { ok: false, out: String(res.error) };
             return { ok: true, out: String((res && res.result) || "") };
         }
-        return { ok: false, out: "未检测到 AutoJs6 的 shizuku 接口，请确认已在 AutoJs6 中开启 Shizuku 权限。" };
+        return { ok: false, out: "未检测到 AutoJs6 的 shizuku 接口" };
     } catch (e) {
         return { ok: false, out: "Shizuku 未运行或未授权：" + e };
     }
@@ -728,8 +914,7 @@ function progressToDelay(p) {
 function delayToProgress(delayStr) {
     const v = parseFloat(delayStr);
     if (isNaN(v)) return 3;
-    const p = Math.round((v - 0.10) / 0.05);
-    return Math.max(0, Math.min(10, p));
+    return Math.max(0, Math.min(10, Math.round((v - 0.10) / 0.05)));
 }
 
 function shortLabel(target) {
@@ -739,78 +924,26 @@ function shortLabel(target) {
     return "原厂小布";
 }
 
-function paintTile(box, titleView, baseTitle, selected, accent) {
+function paintTile(id, selected) {
     const dark = isDarkTheme;
+    const hasBg = getHasBg();
+    const box = ui[id];
+    const titleView = ui[id + "_t"];
+    const subView = ui[id + "_s"];
+    const dotView = ui[id + "_dot"];
+
+    // 统一全玻璃态：选中态为更聚焦通透的亮玻璃 + 精致 6dp 指示微光点，绝不用实心黑/白块破坏质感
     if (selected) {
-        if (accent === "mint") {
-            box.setBackground(makeOpticalGlass(dark ? {
-                radius: 24,
-                body: ["#6610B981", "#3D059669", "#5234D399"],
-                rim: ["#CC6EE7B7", "#A834D399", "#55FFFFFF", "#9910B981", "#CC6EE7B7"],
-                glossTop: "#44FFFFFF",
-                caustic: "#306EE7B7",
-                stroke: 1.4
-            } : {
-                radius: 24,
-                body: ["#D2D1FAE5", "#9EE6FFF5", "#BCA7F3D0"],
-                rim: ["#FAFFFFFF", "#CC34D399", "#A8FFFFFF", "#B86EE7B7", "#FAFFFFFF"],
-                glossTop: "#7EFFFFFF",
-                caustic: "#4834D399",
-                stroke: 1.4
-            }));
-            titleView.setTextColor(LGColor.parseColor(dark ? "#A7F3D0" : "#047857"));
-        } else if (accent === "slate") {
-            box.setBackground(makeOpticalGlass(dark ? {
-                radius: 24,
-                body: ["#5894A3B8", "#3864748B", "#48475569"],
-                rim: ["#AAFFFFFF", "#88CBD5E1", "#44FFFFFF", "#7794A3B8", "#AAFFFFFF"],
-                glossTop: "#36FFFFFF",
-                stroke: 1.35
-            } : {
-                radius: 24,
-                body: ["#D8E2E8F0", "#A8F1F5F9", "#C4CBD5E1"],
-                rim: ["#FAFFFFFF", "#CC94A3B8", "#A0FFFFFF", "#B8CBD5E1", "#FAFFFFFF"],
-                glossTop: "#7AFFFFFF",
-                stroke: 1.35
-            }));
-            titleView.setTextColor(LGColor.parseColor(dark ? "#F1F5F9" : "#334155"));
-        } else {
-            box.setBackground(makeOpticalGlass(dark ? {
-                radius: 24,
-                body: ["#663B82F6", "#3D2563EB", "#550EA5E9"],
-                rim: ["#CC93C5FD", "#B038BDF8", "#55FFFFFF", "#99818CF8", "#CC93C5FD"],
-                glossTop: "#44FFFFFF",
-                caustic: "#3038BDF8",
-                stroke: 1.4
-            } : {
-                radius: 24,
-                body: ["#D4DBEAFE", "#A0EFF6FF", "#BEE0F2FE"],
-                rim: ["#FAFFFFFF", "#CC60A5FA", "#A8FFFFFF", "#B8818CF8", "#FAFFFFFF"],
-                glossTop: "#82FFFFFF",
-                caustic: "#4860A5FA",
-                stroke: 1.4
-            }));
-            titleView.setTextColor(LGColor.parseColor(dark ? "#BAE6FD" : "#1D4ED8"));
-        }
-        titleView.setText("✓ " + baseTitle);
+        box.setBackground(tileGlassOn[id]);
+        titleView.setTextColor(LGColor.parseColor(dark ? "#FFFFFF" : "#0B1324"));
+        subView.setTextColor(LGColor.parseColor(dark ? "#E2E8F0" : "#334155"));
+        setDotColor(dotView, dark ? "#34D399" : "#0F172A");
+        dotView.setVisibility(LGView.VISIBLE);
     } else {
-        box.setBackground(makeOpticalGlass(dark ? {
-            radius: 24,
-            body: ["#24FFFFFF", "#12FFFFFF", "#1CFFFFFF"],
-            rim: ["#4DFFFFFF", "#3838BDF8", "#1EFFFFFF", "#38A78BFA", "#4DFFFFFF"],
-            glossTop: "#20FFFFFF",
-            caustic: "#12FFFFFF",
-            stroke: 1.05
-        } : {
-            radius: 24,
-            body: ["#72FFFFFF", "#3EFFFFFF", "#5CFFFFFF"],
-            rim: ["#E6FFFFFF", "#9493C5FD", "#66FFFFFF", "#8CC4B5FD", "#E6FFFFFF"],
-            glossTop: "#5EFFFFFF",
-            caustic: "#32FFFFFF",
-            stroke: 1.1
-        }));
-        titleView.setTextColor(LGColor.parseColor(dark ? "#E2E8F0" : "#0B1324"));
-        titleView.setText(baseTitle);
+        box.setBackground(tileGlassOff[id]);
+        titleView.setTextColor(LGColor.parseColor(dark ? (hasBg ? "#D8E2EE" : "#CBD5E1") : "#334155"));
+        subView.setTextColor(LGColor.parseColor(dark ? (hasBg ? "#A3B4C8" : "#64748B") : "#64748B"));
+        dotView.setVisibility(LGView.INVISIBLE);
     }
 }
 
@@ -819,97 +952,56 @@ function renderUi() {
     const dark = isDarkTheme;
     try {
         if (!state.shizukuOk) {
-            ui.status_pill.setBackground(makeOpticalGlass({
-                radius: 99,
-                body: dark ? ["#66EF4444", "#40DC2626", "#52F43F5E"] : ["#E0FEE2E2", "#BBFECACA", "#D4FCA5A5"],
-                rim: ["#CCFCA5A5", "#99F87171", "#55FFFFFF", "#99FCA5A5", "#CCFCA5A5"],
-                glossTop: "#44FFFFFF",
-                stroke: 1.1
-            }));
-            ui.status_pill_text.setTextColor(LGColor.parseColor(dark ? "#FECACA" : "#DC2626"));
-            ui.status_pill_text.setText("● Shizuku 未连接");
+            setDotColor(ui.status_dot, "#EF4444");
+            ui.status_label.setText("Shizuku 未连接");
             ui.status_meta.setText("");
-            ui.status_headline.setText("无法连接 Shizuku 服务");
-            ui.pill_rv_val.setText("--");
-            ui.pill_rp_val.setText("--");
-            ui.status_subline.setText("请先打开 Shizuku 启动服务并授权给 AutoJs6，再点右上角刷新");
-            ui.btn_toggle.setBackground(makeOpticalGlass({
-                radius: 99,
-                body: ["#CC64748B", "#B8475569", "#CC334155"],
-                rim: ["#AAFFFFFF", "#80CBD5E1", "#44FFFFFF", "#8094A3B8", "#AAFFFFFF"],
-                glossTop: "#46FFFFFF",
-                stroke: 1.25
-            }));
-            ui.btn_toggle_text.setText("重新检测连接");
-            ui.log_view.setText(state.errorMsg || "Shizuku 连接失败");
+            ui.sum_v_val.setText("--");
+            ui.sum_p_val.setText("--");
+            ui.status_subline.setText("请先打开 Shizuku 启动服务并授权给 AutoJs6");
+            ui.btn_toggle.setBackground(toggleGlassIdle);
+            ui.btn_toggle_t.setTextColor(LGColor.parseColor(dark ? "#F8FAFC" : "#0F172A"));
+            ui.btn_toggle_t.setText("重新检测");
+            ui.log_view.setText(state.errorMsg || "连接失败");
             return;
         }
 
         if (state.running) {
-            ui.status_pill.setBackground(makeOpticalGlass({
-                radius: 99,
-                body: dark ? ["#6610B981", "#42059669", "#5534D399"] : ["#E0D1FAE5", "#B8A7F3D0", "#D0ECFDF5"],
-                rim: ["#CC6EE7B7", "#A834D399", "#66FFFFFF", "#996EE7B7", "#CC6EE7B7"],
-                glossTop: "#55FFFFFF",
-                stroke: 1.1
-            }));
-            ui.status_pill_text.setTextColor(LGColor.parseColor(dark ? "#A7F3D0" : "#047857"));
-            ui.status_pill_text.setText("● 守护运行中");
-            ui.status_meta.setText("PID " + state.pid + (state.wakeupUid ? (" · UID " + state.wakeupUid) : ""));
-            ui.status_headline.setText("双入口液态接管已激活");
-            ui.btn_toggle.setBackground(makeOpticalGlass({
-                radius: 99,
-                body: ["#E8F43F5E", "#D8E11D48", "#E4FB7185"],
-                rim: ["#CCFFFFFF", "#A8FDA4AF", "#66FFFFFF", "#A8FDA4AF", "#CCFFFFFF"],
-                glossTop: "#55FFFFFF",
-                caustic: "#38FDA4AF",
-                stroke: 1.3
-            }));
-            ui.btn_toggle_text.setText("停止全部转发（恢复原厂小布）");
+            setDotColor(ui.status_dot, "#10B981");
+            ui.status_label.setText("运行中");
+            ui.status_meta.setText("PID " + state.pid);
+            ui.btn_toggle.setBackground(toggleGlassIdle);
+            ui.btn_toggle_t.setTextColor(LGColor.parseColor(dark ? "#F8FAFC" : "#0F172A"));
+            ui.btn_toggle_t.setText("停止转发 · 恢复原厂小布");
         } else {
-            ui.status_pill.setBackground(makeOpticalGlass({
-                radius: 99,
-                body: dark ? ["#40FFFFFF", "#26FFFFFF", "#32FFFFFF"] : ["#CCF1F5F9", "#98E2E8F0", "#B8F8FAFC"],
-                rim: ["#99FFFFFF", "#77CBD5E1", "#55FFFFFF", "#77CBD5E1", "#99FFFFFF"],
-                glossTop: "#55FFFFFF",
-                stroke: 1.1
-            }));
-            ui.status_pill_text.setTextColor(LGColor.parseColor(dark ? "#CBD5E1" : "#475569"));
-            ui.status_pill_text.setText("● 已停止");
-            ui.status_meta.setText("原厂小布生效中");
-            ui.status_headline.setText("语音唤醒转发已暂停");
-            ui.btn_toggle.setBackground(makeOpticalGlass({
-                radius: 99,
-                body: ["#E610B981", "#D8059669", "#E234D399"],
-                rim: ["#CCFFFFFF", "#A86EE7B7", "#66FFFFFF", "#A86EE7B7", "#CCFFFFFF"],
-                glossTop: "#55FFFFFF",
-                caustic: "#386EE7B7",
-                stroke: 1.3
-            }));
-            ui.btn_toggle_text.setText("启动双入口语音唤醒转发");
+            setDotColor(ui.status_dot, "#94A3B8");
+            ui.status_label.setText("已停止");
+            ui.status_meta.setText("原厂小布");
+            ui.btn_toggle.setBackground(toggleGlassActive);
+            ui.btn_toggle_t.setTextColor(LGColor.parseColor(dark ? "#FFFFFF" : "#0B1324"));
+            ui.btn_toggle_t.setText("启动语音唤醒转发");
         }
 
-        ui.pill_rv_val.setText(shortLabel(state.voice));
-        ui.pill_rp_val.setText(shortLabel(state.power));
+        ui.sum_v_val.setText(shortLabel(state.voice));
+        ui.sum_p_val.setText(shortLabel(state.power));
 
         const roleName = state.role.indexOf("chatgpt") >= 0
             ? "ChatGPT"
             : (state.role.indexOf("googlequicksearchbox") >= 0 ? "Google / Gemini" : (state.role || "未读取"));
-        ui.status_subline.setText("系统默认数字助理：" + roleName + "  ·  跨 AI 触发自动热切");
+        ui.status_subline.setText("系统默认助理：" + roleName + "  ·  跨 AI 自动热切");
 
-        paintTile(ui.v_chatgpt_session, ui.v_chatgpt_session_t, "ChatGPT 浮层", state.voice === "chatgpt_session", "blue");
-        paintTile(ui.v_gemini_session, ui.v_gemini_session_t, "Gemini 浮层", state.voice === "gemini_session", "mint");
-        paintTile(ui.v_chatgpt_voice, ui.v_chatgpt_voice_t, "ChatGPT 全屏", state.voice === "chatgpt_voice", "blue");
-        paintTile(ui.v_off, ui.v_off_t, "原厂小布", state.voice === "off", "slate");
+        paintTile("v_chatgpt_session", state.voice === "chatgpt_session");
+        paintTile("v_gemini_session", state.voice === "gemini_session");
+        paintTile("v_chatgpt_voice", state.voice === "chatgpt_voice");
+        paintTile("v_off", state.voice === "off");
 
-        paintTile(ui.p_chatgpt_session, ui.p_chatgpt_session_t, "ChatGPT 浮层", state.power === "chatgpt_session", "blue");
-        paintTile(ui.p_gemini_session, ui.p_gemini_session_t, "Gemini 浮层", state.power === "gemini_session", "mint");
-        paintTile(ui.p_chatgpt_voice, ui.p_chatgpt_voice_t, "ChatGPT 全屏", state.power === "chatgpt_voice", "blue");
-        paintTile(ui.p_off, ui.p_off_t, "原厂小布", state.power === "off", "slate");
+        paintTile("p_chatgpt_session", state.power === "chatgpt_session");
+        paintTile("p_gemini_session", state.power === "gemini_session");
+        paintTile("p_chatgpt_voice", state.power === "chatgpt_voice");
+        paintTile("p_off", state.power === "off");
 
         ui.delay_val_text.setText(state.delay + "s");
         ui.sb_delay.setProgress(delayToProgress(state.delay));
-        ui.log_view.setText(state.logs && state.logs.trim() ? state.logs.trim() : "(暂无唤醒记录)");
+        ui.log_view.setText(state.logs && state.logs.trim() ? state.logs.trim() : "暂无记录");
     } finally {
         isSyncingUi = false;
     }
@@ -960,7 +1052,7 @@ function fetchStatusAsync(hintToast) {
 
 function runActionAsync(shellCmd, okToast) {
     if (isBusy) {
-        toast("正在执行上一条指令，请稍候...");
+        toast("请稍候...");
         return;
     }
     isBusy = true;
@@ -978,57 +1070,58 @@ function runActionAsync(shellCmd, okToast) {
 }
 
 // ---------- 事件绑定 ----------
+ui.btn_bg.click(() => showBackgroundMenu());
+
 ui.btn_theme.click(() => {
     isDarkTheme = !isDarkTheme;
     lgStore.put("darkMode", isDarkTheme);
-    applyTheme();
+    applyTextTheme();
     renderUi();
-    toast(isDarkTheme ? "已切换：极夜深色液态玻璃" : "已切换：冰川浅色液态玻璃");
 });
 
 ui.btn_refresh.click(() => fetchStatusAsync("已刷新"));
 
 ui.btn_toggle.click(() => {
     if (!state.shizukuOk) {
-        fetchStatusAsync("重新检测完成");
+        fetchStatusAsync("已重新检测");
         return;
     }
     if (state.running) {
-        runActionAsync("sh " + LG_SCRIPT + " stop", "已停止，恢复原厂小布");
+        runActionAsync("sh " + LG_SCRIPT + " stop", "已停止");
     } else {
-        runActionAsync("sh " + LG_SCRIPT + " start", "已启动双入口转发守护");
+        runActionAsync("sh " + LG_SCRIPT + " start", "已启动");
     }
 });
 
-ui.btn_restart.click(() => runActionAsync("sh " + LG_SCRIPT + " restart", "守护进程已重启"));
+ui.btn_restart.click(() => runActionAsync("sh " + LG_SCRIPT + " restart", "已重启"));
 
 ui.btn_test_voice.click(() => {
     if (state.voice === "off") {
-        toast("当前语音唤醒设为“原厂小布”");
+        toast("当前语音唤醒为原厂小布");
         return;
     }
-    toast("测试语音目标：" + shortLabel(state.voice));
+    toast("测试：" + shortLabel(state.voice));
     threads.start(() => { runShizuku("sh " + LG_SCRIPT + " test voice"); });
 });
 
 ui.btn_test_power.click(() => {
     if (state.power === "off") {
-        toast("当前电源键设为“原厂小布”");
+        toast("当前电源键为原厂小布");
         return;
     }
-    toast("测试电源键目标：" + shortLabel(state.power));
+    toast("测试：" + shortLabel(state.power));
     threads.start(() => { runShizuku("sh " + LG_SCRIPT + " test power"); });
 });
 
-ui.v_chatgpt_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice chatgpt_session", "语音唤醒 → ChatGPT 浮层"));
-ui.v_gemini_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice gemini_session", "语音唤醒 → Gemini 浮层"));
-ui.v_chatgpt_voice.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice chatgpt_voice", "语音唤醒 → ChatGPT 全屏"));
-ui.v_off.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice off", "语音唤醒 → 保留原厂小布"));
+ui.v_chatgpt_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice chatgpt_session", "语音 → ChatGPT 浮层"));
+ui.v_gemini_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice gemini_session", "语音 → Gemini 浮层"));
+ui.v_chatgpt_voice.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice chatgpt_voice", "语音 → ChatGPT 全屏"));
+ui.v_off.click(() => runActionAsync("sh " + LG_SCRIPT + " set-voice off", "语音 → 原厂小布"));
 
-ui.p_chatgpt_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target chatgpt_session", "长按电源键 → ChatGPT 浮层"));
-ui.p_gemini_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target gemini_session", "长按电源键 → Gemini 浮层"));
-ui.p_chatgpt_voice.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target chatgpt_voice", "长按电源键 → ChatGPT 全屏"));
-ui.p_off.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target off", "长按电源键 → 保留原厂小布"));
+ui.p_chatgpt_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target chatgpt_session", "电源键 → ChatGPT 浮层"));
+ui.p_gemini_session.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target gemini_session", "电源键 → Gemini 浮层"));
+ui.p_chatgpt_voice.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target chatgpt_voice", "电源键 → ChatGPT 全屏"));
+ui.p_off.click(() => runActionAsync("sh " + LG_SCRIPT + " set-power-target off", "电源键 → 原厂小布"));
 
 ui.sb_delay.setOnSeekBarChangeListener({
     onProgressChanged: function (seekbar, progress, fromUser) {
@@ -1039,13 +1132,13 @@ ui.sb_delay.setOnSeekBarChangeListener({
     onStopTrackingTouch: function (seekbar) {
         if (isSyncingUi) return;
         const d = progressToDelay(seekbar.getProgress());
-        runActionAsync("sh " + LG_SCRIPT + " set-delay " + d, "交接延迟已保存：" + d + "s");
+        runActionAsync("sh " + LG_SCRIPT + " set-delay " + d, "延迟 " + d + "s");
     }
 });
 
 ui.btn_copy_log.click(() => {
-    setClip(state.logs || "(暂无日志)");
-    toast("已复制运行日志到剪贴板");
+    setClip(state.logs || "暂无记录");
+    toast("已复制");
 });
 
 fetchStatusAsync(null);
