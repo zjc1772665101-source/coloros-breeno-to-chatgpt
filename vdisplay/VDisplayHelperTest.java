@@ -1,3 +1,4 @@
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -183,6 +184,92 @@ public class VDisplayHelperTest {
         equal(false, VDisplayHelper.keyguardHidden(" Other:\n  showing=false"));
     }
 
+    private static void freshChatBreenoGate() throws Exception {
+        AtomicInteger starting = new AtomicInteger();
+        AtomicInteger waits = new AtomicInteger();
+        FakeUi breenoStopFailed = new FakeUi(() -> home(false, false));
+        equal(false, VDisplayHelper.enterFreshChatVoice(breenoStopFailed, 4000, starting::incrementAndGet, () -> {
+            waits.incrementAndGet();
+            return false;
+        }, null));
+        equal(1, waits.get());
+        equal(List.of(), breenoStopFailed.taps);
+
+        FakeUi existingChat = new FakeUi(() -> home(false, false));
+        equal(false, VDisplayHelper.enterFreshChatVoice(existingChat, 4000, starting::incrementAndGet, () -> {
+            existingChat.current = () -> home(true, false);
+            return true;
+        }, null));
+        equal(List.of(), existingChat.taps);
+
+        FakeUi newChat = new FakeUi(() -> home(false, false));
+        newChat.onTap = (x, y) -> newChat.current = () -> home(true, false);
+        equal(false, VDisplayHelper.enterFreshChatVoice(newChat, 4000, starting::incrementAndGet, () -> {
+            newChat.current = () -> home(false, true);
+            return true;
+        }, null));
+        equal(List.of(NEW.cx()), newChat.taps);
+        equal(0, starting.get());
+
+        VDisplayHelper.Box updatedStart = new VDisplayHelper.Box(290, 10, 310, 30);
+        FakeUi fresh = new FakeUi(() -> home(false, false));
+        fresh.onTap = (x, y) -> fresh.current = () -> effort("xhigh");
+        long[] steps = new long[3];
+        equal(true, VDisplayHelper.enterFreshChatVoice(fresh, 4000, starting::incrementAndGet, () -> {
+            VDisplayHelper.UiSnapshot updated = home(false, false);
+            updated.startBtn = updatedStart;
+            fresh.current = () -> updated;
+            return true;
+        }, steps));
+        equal(List.of(updatedStart.cx()), fresh.taps);
+        equal(1, starting.get());
+        equal(true, steps[1] >= 180 && steps[2] >= steps[1]);
+    }
+
+    public static final class FakePower {
+        final List<String> calls = new ArrayList<>();
+        int failEnable;
+        int failDisable;
+
+        public void setPowerMode(int mode, boolean enabled) {
+            calls.add(mode + ":" + enabled);
+            if (mode == (enabled ? failEnable : failDisable)) {
+                throw new IllegalStateException("power call failed after being applied");
+            }
+        }
+    }
+
+    private static void performanceModes() throws Exception {
+        Field setPowerMode = VDisplayHelper.class.getDeclaredField("sPmSetPowerMode");
+        setPowerMode.setAccessible(true);
+        Object previousMethod = setPowerMode.get(null);
+        setPowerMode.set(null, FakePower.class.getMethod("setPowerMode", int.class, boolean.class));
+        try {
+            FakePower halfOpen = new FakePower();
+            halfOpen.failEnable = 3;
+            halfOpen.failDisable = 3;
+            equal(0L, VDisplayHelper.PerfController.engage(halfOpen, 60000));
+            equal(List.of("5:true", "3:true", "3:false", "5:false"), halfOpen.calls);
+
+            FakePower firstMode = new FakePower();
+            firstMode.failEnable = 5;
+            equal(0L, VDisplayHelper.PerfController.engage(firstMode, 60000));
+            equal(List.of("5:true", "5:false"), firstMode.calls);
+
+            FakePower shared = new FakePower();
+            long oldGen = VDisplayHelper.PerfController.engage(shared, 60000);
+            long latestGen = VDisplayHelper.PerfController.engage(shared, 60000);
+            equal(true, oldGen > 0 && latestGen > oldGen);
+            VDisplayHelper.PerfController.release(oldGen);
+            equal(List.of("5:true", "3:true", "5:true", "3:true"), shared.calls);
+            VDisplayHelper.PerfController.release(latestGen);
+            equal(List.of("5:true", "3:true", "5:true", "3:true", "3:false", "5:false"), shared.calls);
+        } finally {
+            VDisplayHelper.PerfController.forceReleaseAll();
+            setPowerMode.set(null, previousMethod);
+        }
+    }
+
     public static final class Rect {
         public int left, top, right, bottom;
     }
@@ -349,29 +436,17 @@ public class VDisplayHelperTest {
         VDisplayHelper.LogMatch m4 = matcher.match("01-01 00:00:10.500 1000 1 1 I ActivityManager: ACTIVATE_SPEECH_ASSIST com.heytap.speechassist/.core.SpeechService callingPackage: android", 31);
         equal("power_speech_service", m4.reason);
         equal("power", m4.sourceKind);
-
-        // beforeTapStart 与 stepTimesOut 契约验证（确保点击语音前同步等待异步杀小布完成）
-        AtomicInteger breenoWaited = new AtomicInteger();
-        long[] steps = new long[3];
-        FakeUi freshCb = new FakeUi(() -> home(false, false));
-        freshCb.onTap = (x, y) -> {
-            if (x == START.cx()) {
-                equal(1, breenoWaited.get());
-                freshCb.current = () -> effort("xhigh");
-            }
-        };
-        equal(true, VDisplayHelper.enterFreshChatVoice(freshCb, 4000, () -> {}, breenoWaited::incrementAndGet, steps));
-        equal(1, breenoWaited.get());
-        equal(true, steps[1] >= 180 && steps[2] >= steps[1]);
     }
 
     public static void main(String[] args) throws Exception {
         labels();
         effortFlow();
         freshChat();
+        freshChatBreenoGate();
+        performanceModes();
         accessibility();
         safeTapAndHangup();
         daemonHelpers();
-        System.out.println("PASS: effort and cancellation, fresh-chat stability, display and accessibility, tap and hangup, daemon helpers");
+        System.out.println("PASS: effort and cancellation, fresh-chat recheck and Breeno gate, power rollback and generation, display and accessibility, tap and hangup, daemon helpers");
     }
 }

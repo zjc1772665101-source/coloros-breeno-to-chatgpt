@@ -699,7 +699,8 @@ public class VDisplayHelper {
     static final class PerfController {
         private static final Object LOCK = new Object();
         private static long sCurrentGen = 0;
-        private static boolean sActive = false;
+        private static boolean sLaunchAttempted;
+        private static boolean sFixedPerformanceAttempted;
         private static Object sPower = null;
         private static ScheduledFuture<?> sGuard = null;
 
@@ -707,6 +708,7 @@ public class VDisplayHelper {
             if (pm == null) return 0;
             synchronized (LOCK) {
                 long gen = ++sCurrentGen;
+                if (sPower != null && sPower != pm) forceReleaseLocked();
                 sPower = pm;
                 if (sGuard != null) {
                     sGuard.cancel(false);
@@ -714,13 +716,15 @@ public class VDisplayHelper {
                 }
                 try {
                     if (sPmSetPowerMode != null) {
+                        // An enable call can throw after the mode has changed.
+                        sLaunchAttempted = true;
                         sPmSetPowerMode.invoke(pm, POWER_MODE_LAUNCH, true);
+                        sFixedPerformanceAttempted = true;
                         sPmSetPowerMode.invoke(pm, POWER_MODE_FIXED_PERFORMANCE, true);
                     }
                     if (sPmSetPowerBoost != null) {
                         sPmSetPowerBoost.invoke(pm, POWER_BOOST_INTERACTION, (int) Math.min(maxHoldMs, 2500));
                     }
-                    sActive = true;
                     sGuard = sBoostTimer.schedule(() -> release(gen), maxHoldMs, TimeUnit.MILLISECONDS);
                     return gen;
                 } catch (Throwable ignored) {
@@ -750,17 +754,17 @@ public class VDisplayHelper {
                 sGuard.cancel(false);
                 sGuard = null;
             }
-            if (!sActive || sPower == null) {
-                sActive = false;
-                return;
+            if (sFixedPerformanceAttempted) {
+                sFixedPerformanceAttempted = false;
+                try { sPmSetPowerMode.invoke(sPower, POWER_MODE_FIXED_PERFORMANCE, false); }
+                catch (Throwable ignored) {}
             }
-            sActive = false;
-            try {
-                if (sPmSetPowerMode != null) {
-                    sPmSetPowerMode.invoke(sPower, POWER_MODE_FIXED_PERFORMANCE, false);
-                    sPmSetPowerMode.invoke(sPower, POWER_MODE_LAUNCH, false);
-                }
-            } catch (Throwable ignored) {}
+            if (sLaunchAttempted) {
+                sLaunchAttempted = false;
+                try { sPmSetPowerMode.invoke(sPower, POWER_MODE_LAUNCH, false); }
+                catch (Throwable ignored) {}
+            }
+            sPower = null;
         }
     }
 
@@ -1488,7 +1492,7 @@ public class VDisplayHelper {
     }
 
     static boolean enterFreshChatVoice(VoiceUi ui, long timeoutMs, Runnable startingVoice,
-                                       Runnable beforeTapStart, long[] stepTimesOut) throws InterruptedException {
+                                       BooleanSupplier beforeTapStart, long[] stepTimesOut) throws InterruptedException {
         long deadline = ui.now() + timeoutMs;
         boolean clickedStart = false;
         long retryAt = 0;
@@ -1530,13 +1534,23 @@ public class VDisplayHelper {
                     homeFrames++;
                     long stableElapsed = now - homeSince;
                     if (now >= retryAt && homeFrames >= 2 && stableElapsed >= FRESH_HOME_STABLE_MS) {
-                        if (beforeTapStart != null) beforeTapStart.run();
+                        if (beforeTapStart != null && !beforeTapStart.getAsBoolean()) {
+                            log("FRESH_BREENO_STOP_FAILED");
+                            return false;
+                        }
                         if (ui.stopped()) return false;
+                        UiSnapshot latest = ui.snapshot();
+                        if (ui.stopped() || ui.now() >= deadline) return false;
+                        if (latest.newChatBtn != null || latest.inExistingChat || latest.inVoice() || latest.startBtn == null) {
+                            homeSince = -1;
+                            homeFrames = 0;
+                            continue;
+                        }
                         startingVoice.run();
                         if (stepTimesOut != null && stepTimesOut.length >= 2 && stepTimesOut[1] == 0) {
                             stepTimesOut[1] = ui.now();
                         }
-                        if (ui.tapNode(snap.startNode, snap.startBtn)) {
+                        if (ui.tapNode(latest.startNode, latest.startBtn)) {
                             clickedStart = true;
                             homeSince = -1;
                             homeFrames = 0;
@@ -1894,7 +1908,7 @@ public class VDisplayHelper {
         long t0 = triggerStartMs > 0 ? triggerStartMs : nowMillis();
         FutureTask<UiaSession> uiaTask = null;
         CountDownLatch breenoLatch = null;
-        AtomicBoolean breenoOk = new AtomicBoolean(true);
+        AtomicBoolean breenoOk = new AtomicBoolean();
         try {
             int[] spec = resolveVirtualDisplaySpec(reqW, reqH, reqDpi);
             session.open(spec[0], spec[1], spec[2]);
@@ -1933,10 +1947,13 @@ public class VDisplayHelper {
             VoiceUi ui = new AndroidVoiceUi(automation, display, session.power, session::stopped);
             long[] freshSteps = new long[3];
             final CountDownLatch waitBreeno = breenoLatch;
-            Runnable awaitBreenoBeforeMic = () -> {
-                if (waitBreeno != null) {
-                    try { waitBreeno.await(1500, TimeUnit.MILLISECONDS); }
-                    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            BooleanSupplier awaitBreenoBeforeMic = () -> {
+                if (waitBreeno == null) return true;
+                try {
+                    return waitBreeno.await(1500, TimeUnit.MILLISECONDS) && breenoOk.get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
                 }
             };
             if (appMode && !enterFreshChatVoice(ui, 9000, () -> session.mayOwnVoice = true, awaitBreenoBeforeMic, freshSteps)) {
