@@ -50,6 +50,7 @@ VDISPLAY_DEX="/data/local/tmp/vdisplay.dex"
 VDISPLAY_PID_FILE="/data/local/tmp/breeno2chatgpt.vdisp.pid"
 VDISPLAY_ID_FILE="/data/local/tmp/breeno2chatgpt.vdisp.id"
 VDISPLAY_STOP_FILE="/data/local/tmp/breeno2chatgpt.vdisp.stop"
+VDISPLAY_START_FILE="/data/local/tmp/breeno2chatgpt.vdisp.ts"
 VDISPLAY_LOG_FILE="/data/local/tmp/breeno2chatgpt.vdisp.log"
 
 normalize_target() {
@@ -715,13 +716,36 @@ run_xhigh_worker() {
     fi
     xhigh_owned || return 1
 
+    # 优先走 110ms UiAutomation 实时控件树引擎（不卡动画、强制新建空白会话、无需死坐标缓存）
+    if [ -f "$VDISPLAY_DEX" ] && command -v app_process64 >/dev/null 2>&1; then
+        : > "$XHIGH_UI_FILE"
+        CLASSPATH="$VDISPLAY_DEX" app_process64 /system/bin VDisplayHelper "$1" > "$XHIGH_UI_FILE" 2>&1 &
+        dump_pid=$!
+        wait "$dump_pid" 2>/dev/null
+        rc=$?
+        dump_pid=""
+        out="$(cat "$XHIGH_UI_FILE" 2>/dev/null || true)"
+        if [ "$rc" -eq 0 ]; then
+            case "$out" in
+                *EFFORT_ALREADY_XHIGH*) log_msg "ChatGPT 语音已在 6 极高（$1）" ;;
+                *EFFORT_SWITCHED_XHIGH*|*EFFORT_CONFIRMED_XHIGH*) log_msg "ChatGPT 语音已切换到 6 极高（$1）" ;;
+                *MAIN_LOCKED_FALLBACK_VOICE*|*VOICE_LOCKED_SKIP_TAP*) log_msg "未确认亮屏解锁，已安全打开 /voice 并跳过点按" ;;
+                *) log_msg "ChatGPT 全屏已完成 6 极高确认（$1）" ;;
+            esac
+            return 0
+        fi
+        err_hint="$(printf '%s\n' "$out" | grep -E 'EFFORT_NOT_FOUND|APP_XHIGH_ENTER_TIMEOUT|SLIDER_OPEN_TIMEOUT|MAIN_FLOW_ERROR|SLIDER_READ_PRO' | tail -n 1)"
+        log_msg "ChatGPT 全屏未能确认 6 极高（$1${err_hint:+: $err_hint}），停止自动点按"
+        return 1
+    fi
+
     if [ "$1" = "app_xhigh" ]; then
         if ! screen_is_unlocked; then
             log_msg "ChatGPT 全屏未确认亮屏解锁，回退 /voice 并跳过自动点按"
             xhigh_owned && launch_voice_link
             return
         fi
-        xhigh_owned && am start -n com.openai.chatgpt/.MainActivity >/dev/null 2>&1 || return 1
+        xhigh_owned && am start -a android.intent.action.VIEW -d 'https://chatgpt.com/' com.openai.chatgpt >/dev/null 2>&1 || return 1
     else
         launch_voice_link || return 1
         if ! screen_is_unlocked; then
@@ -773,11 +797,24 @@ stop_vdisplay() {
             kill -KILL "$vpid" 2>/dev/null || true
         fi
     fi
-    rm -f "$VDISPLAY_PID_FILE" "$VDISPLAY_ID_FILE" "$VDISPLAY_STOP_FILE"
+    rm -f "$VDISPLAY_PID_FILE" "$VDISPLAY_ID_FILE" "$VDISPLAY_STOP_FILE" "$VDISPLAY_START_FILE"
+}
+
+vdisplay_in_grace_period() {
+    [ -f "$VDISPLAY_START_FILE" ] || return 1
+    start_ts="$(cat "$VDISPLAY_START_FILE" 2>/dev/null)"
+    case "$start_ts" in ''|*[!0-9]*) return 1 ;; esac
+    now_ts="$(date +%s)"
+    age=$((now_ts - start_ts))
+    [ "$age" -ge 0 ] && [ "$age" -lt 8 ]
 }
 
 launch_chatgpt_vscreen() {
     if vdisplay_is_running; then
+        if vdisplay_in_grace_period || ! chatgpt_voice_active; then
+            log_msg "锁屏极高正在启动建连中，忽略重复触发信号"
+            return 0
+        fi
         log_msg "锁屏极高语音通话中，再次触发 -> 自动挂断并释放虚拟屏"
         stop_vdisplay
         return 0
@@ -793,13 +830,13 @@ launch_chatgpt_vscreen() {
     vw="${1:-1240}"
     vh="${2:-2772}"
     vdpi="$(get_screen_density 2>/dev/null || printf '560')"
-    # 虚拟屏无挖孔状态栏，右上角「开始语音对话」在 1240x2772 上精准位于 (1114, 120)
-    vtap_x=$(( (vw * 898 + 500) / 1000 ))
-    vtap_y=$(( (vh * 433 + 5000) / 10000 ))
+    vmode="$VOICE_XHIGH_MODE"
+    [ "$vmode" = "voice_xhigh" ] || vmode="app_xhigh"
     rm -f "$VDISPLAY_STOP_FILE" "$VDISPLAY_ID_FILE"
-    log_msg "拉起免解锁虚拟屏 ChatGPT 6 极高 (${vw}x${vh}@${vdpi}, tap=${vtap_x},${vtap_y})"
-    CLASSPATH="$VDISPLAY_DEX" nohup app_process64 /system/bin VDisplayHelper run \
-        "$vw" "$vh" "$vdpi" "$vtap_x" "$vtap_y" "$VDISPLAY_ID_FILE" "$VDISPLAY_STOP_FILE" \
+    date +%s > "$VDISPLAY_START_FILE"
+    log_msg "拉起免解锁虚拟屏 ChatGPT 6 极高 (${vw}x${vh}@${vdpi}, mode=${vmode})"
+    CLASSPATH="$VDISPLAY_DEX" nohup app_process64 /system/bin VDisplayHelper vscreen \
+        "$vmode" "$vw" "$vh" "$vdpi" "$VDISPLAY_ID_FILE" "$VDISPLAY_STOP_FILE" \
         </dev/null > "$VDISPLAY_LOG_FILE" 2>&1 &
     printf '%s\n' "$!" > "$VDISPLAY_PID_FILE"
 }
@@ -934,6 +971,8 @@ run_daemon() {
                         route_tag="${matched}:${ROUTE_SCREEN_STATE}"
                     fi
                     trigger_handoff "$route_tag" "$chosen_target"
+                    # 转发完成后刷新防抖基准，防止同一次唤醒的次级 logcat 延迟 2 秒造成二次误触发
+                    LAST_TRIGGER_EPOCH="$(date +%s)"
                 fi
             fi
         fi

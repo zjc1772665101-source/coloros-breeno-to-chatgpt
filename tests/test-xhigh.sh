@@ -201,4 +201,14 @@ showing=true
 resolve_route_target power
 assert_equal "$RESOLVED_TARGET:$ROUTE_SCREEN_STATE" 'chatgpt_vscreen:locked'
 
-printf 'PASS: single-line XML, coordinates, cache invalidation, flash xhigh/Pro feedback, 4-scene+vscreen routing, lock-screen checks\n'
+# 验证虚拟屏 8 秒启动保护期：刚启动 2 秒内的二次唤醒绝不误挂断，超过 8 秒才放行挂断
+tmp_ts="./_tmp_test_vdisp.ts"
+trap 'rm -f "$tmp_cache" "${tmp_cache}."* "$tmp_conf" "${tmp_conf}."* "$tmp_ts"' EXIT
+VDISPLAY_START_FILE="$tmp_ts"
+now_s="$(date +%s)"
+printf '%s\n' "$((now_s - 2))" > "$tmp_ts"
+vdisplay_in_grace_period || fail 'expected grace period at 2s'
+printf '%s\n' "$((now_s - 9))" > "$tmp_ts"
+if vdisplay_in_grace_period; then fail 'grace period should expire after 8s'; fi
+
+printf 'PASS: single-line XML, coordinates, cache invalidation, flash xhigh/Pro feedback, 4-scene+vscreen routing, grace-period, lock-screen checks\n'

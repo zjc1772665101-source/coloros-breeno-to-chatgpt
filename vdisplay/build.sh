@@ -11,7 +11,7 @@ fi
 rm -rf build
 mkdir -p build
 javac --release 11 -d build VDisplayHelper.java
-java -cp "$R8_JAR" com.android.tools.r8.D8 --min-api 30 --output build build/VDisplayHelper.class
+java -cp "$R8_JAR" com.android.tools.r8.D8 --min-api 30 --output build build/*.class
 mv -f build/classes.dex vdisplay.dex
 rm -rf build
 ls -lh vdisplay.dex
