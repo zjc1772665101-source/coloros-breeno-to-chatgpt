@@ -1,47 +1,64 @@
 ﻿# 一键部署脚本（Windows PowerShell）
 $ErrorActionPreference = "Stop"
-
-$RootDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$RootDir = Split-Path -Parent $PSScriptRoot
 $Adb = if ($env:ADB_BIN) { $env:ADB_BIN } else { "adb" }
+$Dex = Join-Path $RootDir "vdisplay\vdisplay.dex"
+$Controller = Join-Path $RootDir "controller\ChatGPT语音唤醒控制器.js"
 
-if (-not (Get-Command $Adb -ErrorAction SilentlyContinue)) {
-    Write-Error "未找到 adb 命令。请先安装 Android Platform-Tools 并加入 PATH，或设置 `$env:ADB_BIN='C:\path\to\adb.exe'。"
-    exit 1
+function Invoke-Adb {
+    & $Adb @args
+    if ($LASTEXITCODE -ne 0) {
+        throw "adb $($args[0]) 执行失败，退出码 $LASTEXITCODE。"
+    }
 }
 
-Write-Host "==> 1. 检查已连接的 Android 设备..." -ForegroundColor Cyan
-& $Adb devices -l
-$devices = (& $Adb devices) | Where-Object { $_ -match "\tdevice$" }
-if (-not $devices) {
-    Write-Error "未检测到已授权的设备。请确认已开启 USB 调试并在手机上点允许。"
-    exit 1
+if (-not (Get-Command $Adb -CommandType Application -ErrorAction SilentlyContinue)) {
+    throw "未找到 adb。请安装 Platform-Tools 或设置 ADB_BIN。"
+}
+if (-not (Test-Path -LiteralPath $Dex -PathType Leaf) -or (Get-Item -LiteralPath $Dex).Length -eq 0) {
+    throw "缺少 $Dex，请先编译虚拟屏助手。"
 }
 
-Write-Host "==> 2. 规范换行符 (LF) 并推送核心守护脚本..." -ForegroundColor Cyan
-$srcSh = Join-Path $RootDir "breeno2chatgpt.sh"
-$tmpSh = Join-Path $env:TEMP "breeno2chatgpt.lf.sh"
-$content = [System.IO.File]::ReadAllText($srcSh, [System.Text.UTF8Encoding]::new($false)) -replace "`r`n", "`n"
-[System.IO.File]::WriteAllText($tmpSh, $content, [System.Text.UTF8Encoding]::new($false))
+$Devices = @(Invoke-Adb devices -l)
+$Devices | ForEach-Object { Write-Host $_ }
+$Ready = @(foreach ($Line in $Devices) {
+    if ($Line -match '^(\S+)\s+device(?:\s|$)') { $Matches[1] }
+})
+$DeviceCount = @($Devices | Where-Object { $_ -match '^\S+\s+\S+' -and $_ -notmatch '^List of devices attached|^\*' }).Count
+$Serial = $env:ANDROID_SERIAL
+if (-not $Serial) {
+    if ($DeviceCount -gt 1) { throw "检测到多台设备，请设置 ANDROID_SERIAL 后重试。" }
+    if ($Ready.Count -eq 0) { throw "未检测到已授权的设备，请开启 USB 调试并在手机上点允许。" }
+    $Serial = $Ready[0]
+}
+if ($Ready -cnotcontains $Serial) { throw "ANDROID_SERIAL 指定的设备未授权或未连接。" }
+$DeviceArgs = @("-s", $Serial)
+
+$TmpSh = [IO.Path]::GetTempFileName()
 try {
-    & $Adb push $tmpSh /data/local/tmp/breeno2chatgpt.sh
+    $Encoding = [Text.UTF8Encoding]::new($false)
+    $Content = [IO.File]::ReadAllText((Join-Path $RootDir "breeno2chatgpt.sh"), $Encoding) -replace "`r`n", "`n"
+    [IO.File]::WriteAllText($TmpSh, $Content, $Encoding)
+    # 更新前由旧版本结束自己的守护和虚拟屏。
+    Invoke-Adb @DeviceArgs shell 'if [ -f /data/local/tmp/breeno2chatgpt.sh ]; then sh /data/local/tmp/breeno2chatgpt.sh stop; fi'
+    Invoke-Adb @DeviceArgs push $TmpSh /data/local/tmp/breeno2chatgpt.sh
 } finally {
-    Remove-Item $tmpSh -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $TmpSh -ErrorAction SilentlyContinue
 }
-$vdispDex = Join-Path $RootDir "vdisplay\vdisplay.dex"
-if (Test-Path $vdispDex) {
-    & $Adb push $vdispDex /data/local/tmp/vdisplay.dex
-    & $Adb shell "chmod 644 /data/local/tmp/vdisplay.dex"
-}
-
-Write-Host "==> 3. 推送 AutoJs6 手机端控制器（/sdcard/脚本 与 /sdcard/Download）..." -ForegroundColor Cyan
-$ctrlJs = Join-Path $RootDir "controller\ChatGPT语音唤醒控制器.js"
-& $Adb shell "mkdir -p /sdcard/脚本 /sdcard/Download"
-& $Adb push $ctrlJs "/sdcard/脚本/ChatGPT语音唤醒控制器.js"
-& $Adb push $ctrlJs "/sdcard/Download/ChatGPT语音唤醒控制器.js"
-
-Write-Host "==> 4. 校验语法并启动后台守护进程..." -ForegroundColor Cyan
-& $Adb shell "chmod 755 /data/local/tmp/breeno2chatgpt.sh && sh -n /data/local/tmp/breeno2chatgpt.sh && echo SYNTAX=OK && sh /data/local/tmp/breeno2chatgpt.sh restart && sleep 0.5 && sh /data/local/tmp/breeno2chatgpt.sh status"
-
-Write-Host ""
-Write-Host "✅ 部署完成！现在可以拔掉数据线，试着喊“你好小布”或长按电源键 0.5 秒。" -ForegroundColor Green
-Write-Host "💡 提示：在手机打开 AutoJs6，刷新 /sdcard/脚本，即可将「ChatGPT语音唤醒控制器.js」添加到桌面快捷方式。" -ForegroundColor Yellow
+Invoke-Adb @DeviceArgs push $Dex /data/local/tmp/vdisplay.dex
+Invoke-Adb @DeviceArgs shell 'mkdir -p /sdcard/脚本 /sdcard/Download'
+Invoke-Adb @DeviceArgs push $Controller '/sdcard/脚本/ChatGPT语音唤醒控制器.js'
+Invoke-Adb @DeviceArgs push $Controller '/sdcard/Download/ChatGPT语音唤醒控制器.js'
+$VerifyRemote = @'
+chmod 755 /data/local/tmp/breeno2chatgpt.sh &&
+chmod 644 /data/local/tmp/vdisplay.dex &&
+test -s /data/local/tmp/vdisplay.dex &&
+sh -n /data/local/tmp/breeno2chatgpt.sh &&
+echo SYNTAX=OK &&
+sh /data/local/tmp/breeno2chatgpt.sh restart &&
+status=$(sh /data/local/tmp/breeno2chatgpt.sh status) &&
+printf "%s\n" "$status" &&
+printf "%s\n" "$status" | grep -q "^STATUS=RUNNING "
+'@
+Invoke-Adb @DeviceArgs shell (($VerifyRemote -split "\r?\n") -join " ")
+Write-Host "部署完成。请在 AutoJs6 中导入控制器，并按需创建桌面快捷方式。"

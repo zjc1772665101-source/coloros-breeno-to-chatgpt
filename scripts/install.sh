@@ -1,49 +1,46 @@
 #!/usr/bin/env bash
-# 一键部署脚本（macOS / Linux / Windows Git Bash）
 set -euo pipefail
-
 export MSYS_NO_PATHCONV=1
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ADB_BIN="${ADB_BIN:-adb}"
+root_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+adb_bin=${ADB_BIN:-adb}
+dex="$root_dir/vdisplay/vdisplay.dex"
+controller="$root_dir/controller/ChatGPT语音唤醒控制器.js"
+command -v "$adb_bin" >/dev/null || { echo "未找到 adb。请安装 Platform-Tools 或设置 ADB_BIN。" >&2; exit 1; }
+[ -s "$dex" ] || { echo "缺少 $dex，请先编译虚拟屏助手。" >&2; exit 1; }
 
-if ! command -v "$ADB_BIN" >/dev/null 2>&1; then
-    echo "❌ 未找到 adb 命令，请先安装 Android Platform-Tools 并加入 PATH，或设置 ADB_BIN=/path/to/adb"
-    exit 1
+devices=$("$adb_bin" devices -l)
+printf '%s\n' "$devices"
+ready=$(printf '%s\n' "$devices" | awk '$2 == "device" { print $1 }')
+count=$(printf '%s\n' "$devices" | awk 'listed && NF > 1 { n++ } /^List of devices attached/ { listed=1 } END { print n+0 }')
+serial=${ANDROID_SERIAL:-}
+if [ -z "$serial" ]; then
+    if [ "$count" -gt 1 ]; then echo "检测到多台设备，请设置 ANDROID_SERIAL 后重试。" >&2; exit 1; fi
+    if [ -z "$ready" ]; then echo "未检测到已授权的设备，请开启 USB 调试并在手机上点允许。" >&2; exit 1; fi
+    serial=$ready
 fi
+printf '%s\n' "$ready" | grep -Fxq -- "$serial" || { echo "ANDROID_SERIAL 指定的设备未授权或未连接。" >&2; exit 1; }
 
-echo "==> 1. 检查已连接的 Android 设备..."
-"$ADB_BIN" devices -l
-DEVICE_COUNT=$("$ADB_BIN" devices | awk 'NR>1 && $2=="device" {c++} END {print c+0}')
-if [ "$DEVICE_COUNT" -lt 1 ]; then
-    echo "❌ 未检测到已授权的设备。请确认：1) 开启 USB 调试；2) 数据线连接电脑；3) 在手机上点“允许 USB 调试”。"
-    exit 1
-fi
+tmp_sh=$(mktemp)
+trap 'rm -f -- "$tmp_sh"' EXIT
+tr -d '\r' < "$root_dir/breeno2chatgpt.sh" > "$tmp_sh"
+# 更新前由旧版本结束自己的守护和虚拟屏。
+"$adb_bin" -s "$serial" shell 'if [ -f /data/local/tmp/breeno2chatgpt.sh ]; then sh /data/local/tmp/breeno2chatgpt.sh stop; fi'
+"$adb_bin" -s "$serial" push "$tmp_sh" /data/local/tmp/breeno2chatgpt.sh
+"$adb_bin" -s "$serial" push "$dex" /data/local/tmp/vdisplay.dex
+"$adb_bin" -s "$serial" shell 'mkdir -p /sdcard/脚本 /sdcard/Download'
+"$adb_bin" -s "$serial" push "$controller" "/sdcard/脚本/ChatGPT语音唤醒控制器.js"
+"$adb_bin" -s "$serial" push "$controller" "/sdcard/Download/ChatGPT语音唤醒控制器.js"
 
-echo "==> 2. 规范换行符 (LF) 并推送核心守护脚本..."
-TMP_SH="$(mktemp)"
-trap 'rm -f "$TMP_SH"' EXIT
-tr -d '\r' < "$ROOT_DIR/breeno2chatgpt.sh" > "$TMP_SH"
-"$ADB_BIN" push "$TMP_SH" /data/local/tmp/breeno2chatgpt.sh
-if [ -f "$ROOT_DIR/vdisplay/vdisplay.dex" ]; then
-    "$ADB_BIN" push "$ROOT_DIR/vdisplay/vdisplay.dex" /data/local/tmp/vdisplay.dex
-    "$ADB_BIN" shell "chmod 644 /data/local/tmp/vdisplay.dex"
-fi
-
-echo "==> 3. 推送 AutoJs6 手机端控制器（/sdcard/脚本 与 /sdcard/Download）..."
-"$ADB_BIN" shell 'mkdir -p /sdcard/脚本 /sdcard/Download'
-"$ADB_BIN" push "$ROOT_DIR/controller/ChatGPT语音唤醒控制器.js" "/sdcard/脚本/ChatGPT语音唤醒控制器.js"
-"$ADB_BIN" push "$ROOT_DIR/controller/ChatGPT语音唤醒控制器.js" "/sdcard/Download/ChatGPT语音唤醒控制器.js"
-
-echo "==> 4. 校验语法并启动后台守护进程..."
-"$ADB_BIN" shell '
-chmod 755 /data/local/tmp/breeno2chatgpt.sh
-sh -n /data/local/tmp/breeno2chatgpt.sh && echo "SYNTAX=OK"
-sh /data/local/tmp/breeno2chatgpt.sh restart
-sleep 0.5
-sh /data/local/tmp/breeno2chatgpt.sh status
+"$adb_bin" -s "$serial" shell '
+chmod 755 /data/local/tmp/breeno2chatgpt.sh &&
+chmod 644 /data/local/tmp/vdisplay.dex &&
+test -s /data/local/tmp/vdisplay.dex &&
+sh -n /data/local/tmp/breeno2chatgpt.sh &&
+echo SYNTAX=OK &&
+sh /data/local/tmp/breeno2chatgpt.sh restart &&
+status=$(sh /data/local/tmp/breeno2chatgpt.sh status) &&
+printf "%s\n" "$status" &&
+printf "%s\n" "$status" | grep -q "^STATUS=RUNNING "
 '
-
-echo ""
-echo "✅ 部署完成！现在可以拔掉数据线，试着喊“你好小布”或长按电源键 0.5 秒。"
-echo "💡 提示：在手机打开 AutoJs6，刷新 /sdcard/脚本，即可将「ChatGPT语音唤醒控制器.js」添加到桌面快捷方式。"
+echo "部署完成。请在 AutoJs6 中导入控制器，并按需创建桌面快捷方式。"

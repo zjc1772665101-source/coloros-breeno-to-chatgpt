@@ -11,7 +11,7 @@
 // ============================================================================
 
 const LG_SCRIPT = "/data/local/tmp/breeno2chatgpt.sh";
-const BG_CACHE_PATH = "/sdcard/脚本/.voice_control_bg.jpg";
+const BG_CACHE_PATH = new java.io.File(context.getFilesDir(), "breeno2chatgpt-wallpaper.jpg").getAbsolutePath();
 const REQ_PICK_BG = 10421;
 
 const LGColor = android.graphics.Color;
@@ -371,6 +371,11 @@ function styleMinimalSeekBar(seekbar, dark) {
         const bgCol = LGColor.parseColor(dark ? "#28FFFFFF" : "#220F172A");
         const fgCol = LGColor.parseColor(dark ? "#D8FFFFFF" : "#CC0F172A");
         const trackH = dpf(4);
+        const pBg = new LGPaint(LGPaint.ANTI_ALIAS_FLAG);
+        const pFg = new LGPaint(LGPaint.ANTI_ALIAS_FLAG);
+        const rect = new android.graphics.RectF();
+        pBg.setColor(bgCol);
+        pFg.setColor(fgCol);
         const trackDrawable = new LGDrawable({
             draw: function (canvas) {
                 const b = this.getBounds();
@@ -382,16 +387,14 @@ function styleMinimalSeekBar(seekbar, dark) {
                 const bot = cy + trackH * 0.5;
                 const r = trackH * 0.5;
 
-                const pBg = new LGPaint(LGPaint.ANTI_ALIAS_FLAG);
-                pBg.setColor(bgCol);
-                canvas.drawRoundRect(new android.graphics.RectF(0, top, w, bot), r, r, pBg);
+                rect.set(0, top, w, bot);
+                canvas.drawRoundRect(rect, r, r, pBg);
 
                 const max = Math.max(1, seekbar.getMax());
                 const ratio = Math.max(0, Math.min(1, seekbar.getProgress() / max));
                 if (ratio > 0.001) {
-                    const pFg = new LGPaint(LGPaint.ANTI_ALIAS_FLAG);
-                    pFg.setColor(fgCol);
-                    canvas.drawRoundRect(new android.graphics.RectF(0, top, w * ratio, bot), r, r, pFg);
+                    rect.set(0, top, w * ratio, bot);
+                    canvas.drawRoundRect(rect, r, r, pFg);
                 }
             },
             setAlpha: function () {},
@@ -598,7 +601,7 @@ ui.layout(
                                 <text id="xhigh_off_t" w="*" text="默认 /voice" textSize="12sp" textStyle="bold" gravity="center" padding="0dp 11dp" />
                             </frame>
                         </horizontal>
-                        <text id="xhigh_note" text="亮屏自动进主页点语音（继承 6 极高，不误选 Pro）。锁屏极高由本地虚拟屏离线直连，再次触发即挂断。" textSize="11sp" textColor="#94A3B8" margin="6dp 8dp 6dp 0dp" />
+                        <text id="xhigh_note" text="全屏和虚拟屏都从空白新聊天进入语音，再核对 6 极高。" textSize="11sp" textColor="#94A3B8" margin="6dp 8dp 6dp 0dp" />
                     </vertical>
 
                     {/* 运行日志 */}
@@ -645,7 +648,6 @@ ui.card_log.setBackground(makeTrueLiquidGlass(ui.card_log, 30, 1.0, getDark, get
 ui.btn_bg.setBackground(makeTrueLiquidGlass(ui.btn_bg, 99, 1.0, getDark, getHasBg));
 ui.btn_theme.setBackground(makeTrueLiquidGlass(ui.btn_theme, 99, 1.0, getDark, getHasBg));
 ui.btn_refresh.setBackground(makeTrueLiquidGlass(ui.btn_refresh, 99, 1.0, getDark, getHasBg));
-ui.btn_restart.setBackground(makeTrueLiquidGlass(ui.btn_restart, 99, 1.0, getDark, getHasBg));
 ui.summary_voice.setBackground(makeTrueLiquidGlass(ui.summary_voice, 18, 0.0, getDark, getHasBg));
 ui.summary_power.setBackground(makeTrueLiquidGlass(ui.summary_power, 18, 0.0, getDark, getHasBg));
 
@@ -675,17 +677,17 @@ const xhighOptions = {
     app_xhigh: {
         label: "首轮极高",
         subtitle: "首轮极高 · xhigh",
-        note: "亮屏自动进主页点语音（继承 6 极高，不误选 Pro）。锁屏极高由本地虚拟屏离线直连，再次触发即挂断。"
+        note: "全屏和虚拟屏都从空白新聊天进入语音，再核对 6 极高。"
     },
     voice_xhigh: {
         label: "秒开再切",
         subtitle: "秒开切极高 · xhigh",
-        note: "亮屏秒开 /voice 后闪电切至 6 极高（闭环防误选 Pro）。锁屏极高由本地虚拟屏离线直连，再次触发即挂断。"
+        note: "全屏和虚拟屏都先打开 /voice，再自动尝试切到 6 极高。"
     },
     off: {
         label: "默认 /voice",
         subtitle: "官方默认 /voice",
-        note: "亮屏按官方默认打开 /voice 不自动切档。锁屏极高仍由本地虚拟屏离线直连，再次触发即挂断。"
+        note: "全屏直接打开 /voice。虚拟屏仍从空白新聊天进入并尝试切到 6 极高。"
     }
 };
 Object.keys(xhighOptions).forEach(mode => {
@@ -696,6 +698,9 @@ Object.keys(xhighOptions).forEach(mode => {
     attachSubtleTouch(view);
 });
 const toggleGlassIdle = makeTrueLiquidGlass(ui.btn_toggle, 99, 2.0, getDark, getHasBg);
+const hangupGlass = makeTrueLiquidGlass(ui.btn_restart, 99, 3.0, getDark, getHasBg);
+const restartGlass = makeTrueLiquidGlass(ui.btn_restart, 99, 1.0, getDark, getHasBg);
+ui.btn_restart.setBackground(restartGlass);
 const toggleGlassActive = makeTrueLiquidGlass(ui.btn_toggle, 99, 3.0, getDark, getHasBg);
 
 // 滚动时实时重绘所有光学玻璃，让壁纸折射画面跟手流动
@@ -714,62 +719,56 @@ function invalidateAllOptical() {
 }
 
 // ---------- 自定义壁纸加载 + 折射纹理生成 ----------
-function applyBackgroundImage() {
-    const hasBg = getHasBg();
-    if (!hasBg) {
-        sharedBgShader = null;
-        ui.bg_image.setVisibility(LGView.GONE);
-        ui.bg_scrim.setVisibility(LGView.GONE);
+let wallpaperRequestId = 0;
+let wallpaperDecodeId = 0;
+
+function renderWallpaper(bmp, decodeId) {
+    if (decodeId !== wallpaperDecodeId) return;
+    sharedBgShader = null;
+    ui.bg_image.setVisibility(bmp ? LGView.VISIBLE : LGView.GONE);
+    ui.bg_scrim.setVisibility(bmp ? LGView.VISIBLE : LGView.GONE);
+    if (!bmp) {
+        ui.bg_image.setImageDrawable(null);
         invalidateAllOptical();
         return;
     }
+    ui.bg_image.setImageBitmap(bmp);
+    sharedBgW = ui.root_frame.getWidth() || LG_DM.widthPixels;
+    sharedBgH = ui.root_frame.getHeight() || LG_DM.heightPixels;
+    sharedBgShader = buildRefractBgShader(bmp, sharedBgW, sharedBgH);
+    applyBgBlurAndScrim();
+    ui.root_frame.post(function () {
+        if (decodeId !== wallpaperDecodeId) return;
+        const rw = ui.bg_image.getWidth();
+        const rh = ui.bg_image.getHeight();
+        if (rw > 0 && rh > 0 && (rw !== sharedBgW || rh !== sharedBgH)) {
+            sharedBgW = rw;
+            sharedBgH = rh;
+            sharedBgShader = buildRefractBgShader(bmp, rw, rh);
+        }
+        invalidateAllOptical();
+    });
+}
 
+function applyBackgroundImage() {
+    const decodeId = ++wallpaperDecodeId;
+    if (!getHasBg()) {
+        renderWallpaper(null, decodeId);
+        return;
+    }
+    const path = customBgPath;
     threads.start(function () {
+        let bmp = null;
         try {
             const opts = new LGBitmapFactory.Options();
             opts.inJustDecodeBounds = true;
-            LGBitmapFactory.decodeFile(customBgPath, opts);
+            LGBitmapFactory.decodeFile(path, opts);
             const maxDim = Math.max(opts.outWidth, opts.outHeight);
             opts.inJustDecodeBounds = false;
             opts.inSampleSize = maxDim > 2600 ? Math.ceil(maxDim / 2000) : 1;
-            const bmp = LGBitmapFactory.decodeFile(customBgPath, opts);
-
-            if (!bmp) {
-                ui.run(() => {
-                    sharedBgShader = null;
-                    ui.bg_image.setVisibility(LGView.GONE);
-                    ui.bg_scrim.setVisibility(LGView.GONE);
-                });
-                return;
-            }
-
-            // 使用真实的全屏 View 尺寸（含状态栏 2772px，彻底避免底部 139px 越界拉丝）
-            const realDm = new android.util.DisplayMetrics();
-            try { activity.getWindowManager().getDefaultDisplay().getRealMetrics(realDm); } catch (e) {}
-            const sw = ui.root_frame.getWidth() > 0 ? ui.root_frame.getWidth() : (realDm.widthPixels || LG_DM.widthPixels);
-            const sh = ui.root_frame.getHeight() > 0 ? ui.root_frame.getHeight() : (realDm.heightPixels || LG_DM.heightPixels);
-            sharedBgW = sw;
-            sharedBgH = sh;
-            sharedBgShader = buildRefractBgShader(bmp, sw, sh);
-
-            ui.run(function () {
-                ui.bg_image.setImageBitmap(bmp);
-                ui.bg_image.setVisibility(LGView.VISIBLE);
-                ui.bg_scrim.setVisibility(LGView.VISIBLE);
-                applyBgBlurAndScrim();
-                // 布局完成后再按 bg_image 精确宽高对齐一次（1:1 零拉丝）
-                ui.root_frame.post(function () {
-                    const rw = ui.bg_image.getWidth();
-                    const rh = ui.bg_image.getHeight();
-                    if (rw > 0 && rh > 0 && (rw !== sharedBgW || rh !== sharedBgH)) {
-                        sharedBgW = rw;
-                        sharedBgH = rh;
-                        sharedBgShader = buildRefractBgShader(bmp, rw, rh);
-                    }
-                    invalidateAllOptical();
-                });
-            });
+            bmp = LGBitmapFactory.decodeFile(path, opts);
         } catch (e) {}
+        ui.run(() => renderWallpaper(bmp, decodeId));
     });
 }
 
@@ -785,47 +784,62 @@ function applyBgBlurAndScrim() {
     ui.bg_scrim.setBackgroundColor(LGColor.parseColor(scrimHex));
 }
 
+function decodePickedImage(resolver, uri, opts) {
+    const stream = resolver.openInputStream(uri);
+    if (!stream) throw new Error("无法打开图片");
+    try {
+        return LGBitmapFactory.decodeStream(stream, null, opts);
+    } finally {
+        stream.close();
+    }
+}
+
 ui.emitter.on("activity_result", function (reqCode, resCode, data) {
     if (reqCode !== REQ_PICK_BG) return;
     if (resCode !== android.app.Activity.RESULT_OK || !data || !data.getData()) return;
     const uri = data.getData();
-    toast("正在生成光学折射壁纸...");
+    const requestId = ++wallpaperRequestId;
+    const decodeId = ++wallpaperDecodeId;
     threads.start(function () {
         try {
             const resolver = context.getContentResolver();
-            const bOpts = new LGBitmapFactory.Options();
-            bOpts.inJustDecodeBounds = true;
-            let is1 = resolver.openInputStream(uri);
-            LGBitmapFactory.decodeStream(is1, null, bOpts);
-            is1.close();
-
-            const maxDim = Math.max(bOpts.outWidth, bOpts.outHeight);
-            const dOpts = new LGBitmapFactory.Options();
-            dOpts.inSampleSize = maxDim > 2600 ? Math.ceil(maxDim / 2000) : 1;
-            let is2 = resolver.openInputStream(uri);
-            const bmp = LGBitmapFactory.decodeStream(is2, null, dOpts);
-            is2.close();
-
-            if (!bmp) {
-                ui.run(() => toast("图片读取失败，请换一张重试"));
-                return;
+            const opts = new LGBitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            decodePickedImage(resolver, uri, opts);
+            const maxDim = Math.max(opts.outWidth, opts.outHeight);
+            opts.inJustDecodeBounds = false;
+            opts.inSampleSize = maxDim > 2600 ? Math.ceil(maxDim / 2000) : 1;
+            const bmp = decodePickedImage(resolver, uri, opts);
+            if (!bmp) throw new Error("图片读取失败，请换一张重试");
+            const output = new java.io.ByteArrayOutputStream();
+            let imageBytes;
+            try {
+                if (!bmp.compress(LGBitmap.CompressFormat.JPEG, 92, output)) throw new Error("图片编码失败");
+                imageBytes = output.toByteArray();
+            } finally {
+                output.close();
             }
-            files.ensureDir(BG_CACHE_PATH);
-            const fos = new java.io.FileOutputStream(BG_CACHE_PATH);
-            bmp.compress(LGBitmap.CompressFormat.JPEG, 92, fos);
-            fos.flush();
-            fos.close();
-
-            customBgPath = BG_CACHE_PATH;
-            lgStore.put("bgPath", customBgPath);
             ui.run(function () {
-                applyBackgroundImage();
+                if (requestId !== wallpaperRequestId) return;
+                const cache = new android.util.AtomicFile(new java.io.File(BG_CACHE_PATH));
+                const stream = cache.startWrite();
+                let committed = false;
+                try {
+                    stream.write(imageBytes);
+                    cache.finishWrite(stream);
+                    committed = true;
+                } finally {
+                    if (!committed) cache.failWrite(stream);
+                }
+                customBgPath = BG_CACHE_PATH;
+                lgStore.put("bgPath", customBgPath);
+                renderWallpaper(bmp, decodeId);
                 applyTextTheme();
                 renderUi();
                 toast("已应用自定义折射壁纸");
             });
         } catch (e) {
-            ui.run(() => toast("设置壁纸失败：" + e));
+            ui.run(() => { if (requestId === wallpaperRequestId) toast("设置壁纸失败：" + e); });
         }
     });
 });
@@ -863,6 +877,7 @@ function showBackgroundMenu() {
             invalidateAllOptical();
             toast("玻璃柔焦已切换：" + blurNames[glassBlurLevel]);
         } else if (idx === 2) {
+            ++wallpaperRequestId;
             customBgPath = "";
             lgStore.put("bgPath", "");
             applyBackgroundImage();
@@ -905,6 +920,8 @@ function stopOpticalClock() {
     } catch (e) {}
 }
 
+ui.emitter.on("pause", stopOpticalClock);
+ui.emitter.on("resume", startOpticalClock);
 ui.emitter.on("destroy", stopOpticalClock);
 events.on("exit", stopOpticalClock);
 
@@ -1080,6 +1097,7 @@ let state = {
     delay: "0.25",
     xhighMode: "app_xhigh",
     vdisplayActive: false,
+    vdisplayStarting: false,
     wakeupUid: "",
     role: "",
     logs: "",
@@ -1093,24 +1111,16 @@ let isBusy = false;
 
 function runShizuku(cmd) {
     try {
-        if (typeof shizuku === "function") {
-            const res = shizuku(cmd);
-            if (typeof res === "string") return { ok: true, out: res };
-            if (res && res.code === 0 && typeof res.result === "string") return { ok: true, out: res.result };
-            if (res && typeof res.result === "string" && res.result.trim()) return { ok: true, out: res.result };
-            if (res && typeof res.error === "string" && res.error.trim()) return { ok: false, out: res.error };
-            return { ok: true, out: String(res || "") };
+        let res;
+        if (typeof shizuku === "function") res = shizuku(cmd);
+        else if (typeof shizuku === "object" && shizuku && typeof shizuku.execCommand === "function") res = shizuku.execCommand(cmd);
+        if (!res || res.code !== 0) {
+            const detail = res && (res.error || res.result);
+            return { ok: false, out: detail ? String(detail).trim() : ("未获得成功退出码（" + (res ? res.code : "无结果") + "）") };
         }
-        if (typeof shizuku === "object" && shizuku && typeof shizuku.execCommand === "function") {
-            const commandResult = shizuku.execCommand(cmd);
-            if (commandResult && commandResult.error && String(commandResult.error).trim()) {
-                return { ok: false, out: String(commandResult.error) };
-            }
-            return { ok: true, out: String((commandResult && commandResult.result) || "") };
-        }
-        return { ok: false, out: "未检测到 AutoJs6 的 shizuku 接口" };
+        return { ok: true, out: String(res.result || "") };
     } catch (e) {
-        return { ok: false, out: "Shizuku 未运行或未授权：" + e };
+        return { ok: false, out: "Shizuku 执行失败：" + e };
     }
 }
 
@@ -1128,7 +1138,7 @@ function shortLabel(target) {
     if (target === "chatgpt_session") return "ChatGPT 浮层";
     if (target === "gemini_session" || target === "gemini") return "Gemini 浮层";
     if (target === "chatgpt_voice") return "ChatGPT 全屏";
-    if (target === "chatgpt_vscreen") return "极高语音";
+    if (target === "chatgpt_vscreen") return "ChatGPT 虚拟屏";
     return "原厂小布";
 }
 
@@ -1178,6 +1188,20 @@ function getEntrySceneTarget(entry, scene) {
     return scene === "locked" ? state.powerLocked : state.powerUnlocked;
 }
 
+function voiceRouteTarget(entry, scene) {
+    const target = getEntrySceneTarget(entry, scene);
+    if (target === "chatgpt_voice" || target === "chatgpt_vscreen") return target;
+    return scene === "locked" ? "chatgpt_vscreen" : "chatgpt_voice";
+}
+
+function voiceRouteTile(entry, scene, xhighSubtitle) {
+    const target = voiceRouteTarget(entry, scene);
+    const prefix = entry === "voice" ? "v" : "p";
+    ui[prefix + "_chatgpt_voice_t"].setText(fullLabel(target));
+    ui[prefix + "_chatgpt_voice_s"].setText(target === "chatgpt_vscreen" ? "免解锁纯语音 · 再触发挂断" : xhighSubtitle);
+    return target;
+}
+
 function renderUi() {
     isSyncingUi = true;
     const dark = isDarkTheme;
@@ -1185,19 +1209,22 @@ function renderUi() {
         const curXhigh = xhighOptions[state.xhighMode] || xhighOptions.app_xhigh;
         const xhighSub = curXhigh.subtitle;
         ui.xhigh_note.setText(curXhigh.note);
+        const canHangup = state.shizukuOk && (state.vdisplayActive || state.vdisplayStarting);
+        ui.btn_restart.setBackground(canHangup ? hangupGlass : restartGlass);
+        ui.btn_restart_t.setText(canHangup ? (state.vdisplayActive ? "挂断语音" : "取消启动") : "重启");
+        ui.btn_restart_t.setTextColor(LGColor.parseColor(canHangup && dark ? "#FFFFFF"
+            : (dark ? "#F8FAFC" : "#0F172A")));
 
         ui.btn_test_voice.setText(voiceScene === "locked" ? "测试锁屏" : "测试解锁");
         ui.btn_test_power.setText(powerScene === "locked" ? "测试锁屏" : "测试解锁");
 
         ui.v_chatgpt_session_s.setText(voiceScene === "locked" ? "免解锁浮层 · 即时" : "轻快浮层 · 默认即时");
         ui.v_gemini_session_s.setText(voiceScene === "locked" ? "免解锁浮层 · 直答" : "轻快浮层 · 即问即答");
-        ui.v_chatgpt_voice_t.setText(voiceScene === "locked" ? "ChatGPT 锁屏极高" : "ChatGPT 全屏");
-        ui.v_chatgpt_voice_s.setText(voiceScene === "locked" ? "免解锁纯语音 · 再按挂断" : xhighSub);
+        const voiceTile = voiceRouteTile("voice", voiceScene, xhighSub);
 
         ui.p_chatgpt_session_s.setText(powerScene === "locked" ? "免解锁浮层 · 即时" : "轻快浮层 · 默认即时");
         ui.p_gemini_session_s.setText(powerScene === "locked" ? "免解锁浮层 · 直答" : "轻快浮层 · 即问即答");
-        ui.p_chatgpt_voice_t.setText(powerScene === "locked" ? "ChatGPT 锁屏极高" : "ChatGPT 全屏");
-        ui.p_chatgpt_voice_s.setText(powerScene === "locked" ? "免解锁纯语音 · 再按挂断" : xhighSub);
+        const powerTile = voiceRouteTile("power", powerScene, xhighSub);
         Object.keys(xhighOptions).forEach(mode => {
             const id = "xhigh_" + mode;
             const selected = mode === state.xhighMode;
@@ -1256,8 +1283,8 @@ function renderUi() {
             ? "ChatGPT"
             : (state.role.indexOf("googlequicksearchbox") >= 0 ? "Google / Gemini" : (state.role || "未读取"));
         ui.status_subline.setText(state.vdisplayActive
-            ? "锁屏极高语音通话中  ·  再次触发或点重启即可挂断"
-            : ("默认助理：" + roleName + "  ·  锁屏与解锁独立分流"));
+            ? "虚拟屏语音通话中，可再次触发或点挂断"
+            : (state.vdisplayStarting ? "虚拟屏正在启动或收尾" : "默认助理：" + roleName));
 
         paintSceneTab("v_scene_unlocked", voiceScene === "unlocked", state.voiceUnlocked);
         paintSceneTab("v_scene_locked", voiceScene === "locked", state.voiceLocked);
@@ -1267,17 +1294,13 @@ function renderUi() {
         const activeVoiceTarget = getEntrySceneTarget("voice", voiceScene);
         paintTile("v_chatgpt_session", activeVoiceTarget === "chatgpt_session");
         paintTile("v_gemini_session", activeVoiceTarget === "gemini_session");
-        paintTile("v_chatgpt_voice", voiceScene === "locked"
-            ? activeVoiceTarget === "chatgpt_vscreen"
-            : activeVoiceTarget === "chatgpt_voice");
+        paintTile("v_chatgpt_voice", activeVoiceTarget === voiceTile);
         paintTile("v_off", activeVoiceTarget === "off");
 
         const activePowerTarget = getEntrySceneTarget("power", powerScene);
         paintTile("p_chatgpt_session", activePowerTarget === "chatgpt_session");
         paintTile("p_gemini_session", activePowerTarget === "gemini_session");
-        paintTile("p_chatgpt_voice", powerScene === "locked"
-            ? activePowerTarget === "chatgpt_vscreen"
-            : activePowerTarget === "chatgpt_voice");
+        paintTile("p_chatgpt_voice", activePowerTarget === powerTile);
         paintTile("p_off", activePowerTarget === "off");
 
         ui.delay_val_text.setText(state.delay + "s");
@@ -1288,57 +1311,50 @@ function renderUi() {
     }
 }
 
+function readStatus(out) {
+    const separator = out.match(/^--- RECENT LOG ---\r?$/m);
+    const headerPart = separator ? out.slice(0, separator.index) : out;
+    const status = headerPart.match(/^STATUS=(RUNNING|STOPPED)(?:[ \t]+([^\r\n]*))?$/m);
+    if (!status) return false;
+    const fields = status[2] || "";
+    const routes = (headerPart.match(/^ROUTES[ \t]+([^\r\n]*)$/m) || [])[1] || "";
+    const readTarget = (line, key) => {
+        const match = line.match(new RegExp("(?:^| )" + key + "=(chatgpt_session|gemini_session|chatgpt_voice|chatgpt_vscreen|off)(?: |$)"));
+        return match ? match[1] : "";
+    };
+    const fallbackVoice = readTarget(fields, "voice") || "chatgpt_voice";
+    const fallbackPower = readTarget(fields, "power") || "chatgpt_voice";
+    const voiceMode = headerPart.match(/^VOICE_XHIGH_MODE=(app_xhigh|voice_xhigh|off)[ \t]*\r?$/m);
+    const vdisplay = headerPart.match(/^VDISPLAY=(ACTIVE|STARTING|IDLE)(?:[ \t]+[^\r\n]*)?\r?$/m);
+    state.running = status[1] === "RUNNING";
+    state.pid = (fields.match(/(?:^| )pid=(\d+)/) || [])[1] || "";
+    state.voiceUnlocked = readTarget(routes, "voice_unlocked") || fallbackVoice;
+    state.voiceLocked = readTarget(routes, "voice_locked") || (fallbackVoice === "chatgpt_voice" ? "chatgpt_session" : fallbackVoice);
+    state.powerUnlocked = readTarget(routes, "power_unlocked") || fallbackPower;
+    state.powerLocked = readTarget(routes, "power_locked") || (fallbackPower === "chatgpt_voice" ? "chatgpt_session" : fallbackPower);
+    state.delay = (fields.match(/(?:^| )delay=([0-9.]+)s/) || [])[1] || "0.25";
+    state.xhighMode = voiceMode ? voiceMode[1] : "app_xhigh";
+    state.vdisplayActive = !!vdisplay && vdisplay[1] === "ACTIVE";
+    state.vdisplayStarting = !!vdisplay && vdisplay[1] === "STARTING";
+    state.wakeupUid = (headerPart.match(/^WAKEUP_UID=(\d+)\r?$/m) || [])[1] || "";
+    state.role = (headerPart.match(/^ASSISTANT_ROLE=([^\r\n]*)$/m) || [])[1] || "";
+    state.logs = separator ? out.slice(separator.index + separator[0].length).trim() : "";
+    return true;
+}
+
 function fetchStatusAsync(hintToast) {
     if (isBusy) return;
     isBusy = true;
     threads.start(function () {
-        try {
-            const cmd = "sh " + LG_SCRIPT + " status; echo '===ROLE==='; cmd role get-role-holders android.app.role.ASSISTANT 2>/dev/null";
-            const r = runShizuku(cmd);
-            if (!r.ok || r.out.indexOf("STATUS=") < 0) {
-                state.shizukuOk = false;
-                state.errorMsg = r.out || "未找到脚本 " + LG_SCRIPT;
-            } else {
-                state.shizukuOk = true;
-                state.errorMsg = "";
-                const parts = r.out.split("===ROLE===");
-                const mainPart = parts[0] || "";
-                state.role = (parts[1] || "").trim();
-
-                state.running = /STATUS=RUNNING/.test(mainPart);
-                const pidM = mainPart.match(/pid=(\d+)/);
-                const voiceM = mainPart.match(/voice=([a-z_]+)/);
-                const powerM = mainPart.match(/power=([a-z_]+)/);
-                const vuM = mainPart.match(/voice_unlocked=([a-z_]+)/);
-                const vlM = mainPart.match(/voice_locked=([a-z_]+)/);
-                const puM = mainPart.match(/power_unlocked=([a-z_]+)/);
-                const plM = mainPart.match(/power_locked=([a-z_]+)/);
-                const delayM = mainPart.match(/delay=([0-9.]+)s/);
-                const xhighM = mainPart.match(/^VOICE_XHIGH_MODE=(app_xhigh|voice_xhigh|off)\s*$/m);
-                const uidM = mainPart.match(/WAKEUP_UID=(\d+)/);
-
-                const fallbackVoice = voiceM ? voiceM[1] : "chatgpt_voice";
-                const fallbackPower = powerM ? powerM[1] : "chatgpt_voice";
-                state.pid = pidM ? pidM[1] : "";
-                state.voiceUnlocked = vuM ? vuM[1] : fallbackVoice;
-                state.voiceLocked = vlM ? vlM[1] : (fallbackVoice === "chatgpt_voice" ? "chatgpt_session" : fallbackVoice);
-                state.powerUnlocked = puM ? puM[1] : fallbackPower;
-                state.powerLocked = plM ? plM[1] : (fallbackPower === "chatgpt_voice" ? "chatgpt_session" : fallbackPower);
-                state.delay = delayM ? delayM[1] : "0.25";
-                state.xhighMode = xhighM ? xhighM[1] : "app_xhigh";
-                state.vdisplayActive = /^VDISPLAY=ACTIVE\b/m.test(mainPart);
-                state.wakeupUid = uidM ? uidM[1] : "";
-
-                const logSplit = mainPart.split("--- RECENT LOG ---");
-                state.logs = logSplit.length > 1 ? logSplit[1].trim() : "";
-            }
-            ui.run(function () {
-                renderUi();
-                if (hintToast) toast(hintToast);
-            });
-        } finally {
+        const cmd = "role=$(cmd role get-role-holders android.app.role.ASSISTANT 2>/dev/null); printf 'ASSISTANT_ROLE=%s\\n' \"$role\"; sh " + LG_SCRIPT + " status";
+        const r = runShizuku(cmd);
+        ui.run(function () {
             isBusy = false;
-        }
+            state.shizukuOk = r.ok && readStatus(r.out);
+            state.errorMsg = state.shizukuOk ? "" : (r.out || "未找到脚本 " + LG_SCRIPT);
+            renderUi();
+            if (hintToast && state.shizukuOk) toast(hintToast);
+        });
     });
 }
 
@@ -1349,17 +1365,13 @@ function runActionAsync(shellCmd, okToast, expectedOutput) {
     }
     isBusy = true;
     threads.start(function () {
-        let success = false;
-        try {
-            const r = runShizuku(shellCmd);
-            success = r.ok && (!expectedOutput || r.out.indexOf(expectedOutput) >= 0);
-            if (!success) {
-                ui.run(() => toast("执行失败：" + r.out));
-            }
-        } finally {
+        const r = runShizuku(shellCmd);
+        const success = r.ok && expectedOutput.test(r.out);
+        ui.run(function () {
             isBusy = false;
+            if (!success) toast("执行失败：" + (r.out || "未收到预期回执"));
             fetchStatusAsync(success ? okToast : null);
-        }
+        });
     });
 }
 
@@ -1381,13 +1393,19 @@ ui.btn_toggle.click(() => {
         return;
     }
     if (state.running) {
-        runActionAsync("sh " + LG_SCRIPT + " stop", "已停止");
+        runActionAsync("sh " + LG_SCRIPT + " stop", "已停止", /^(?:STOPPED \(pid=\d+\)|NOT_RUNNING)\r?$/m);
     } else {
-        runActionAsync("sh " + LG_SCRIPT + " start", "已启动");
+        runActionAsync("sh " + LG_SCRIPT + " start", "已启动", /^STARTED \(pid=\d+, [^\r\n]+\)\r?$/m);
     }
 });
 
-ui.btn_restart.click(() => runActionAsync("sh " + LG_SCRIPT + " restart", "已重启"));
+ui.btn_restart.click(() => {
+    if (state.shizukuOk && (state.vdisplayActive || state.vdisplayStarting)) {
+        runActionAsync("sh " + LG_SCRIPT + " stop-vdisplay", "虚拟屏已结束", /^VDISPLAY_STOPPED\r?$/m);
+    } else {
+        runActionAsync("sh " + LG_SCRIPT + " restart", "已重启", /^STARTED \(pid=\d+, [^\r\n]+\)\r?$/m);
+    }
+});
 
 function sceneTitle(scene) {
     return scene === "locked" ? "锁屏时" : "解锁后";
@@ -1398,7 +1416,7 @@ function setRouteTarget(entry, scene, target) {
     runActionAsync(
         "sh " + LG_SCRIPT + " set-route " + entry + " " + scene + " " + target,
         entryName + "·" + sceneTitle(scene) + " → " + fullLabel(target),
-        "CONFIG_SAVED: route=" + entry + "_" + scene + "=" + target
+        new RegExp("^CONFIG_SAVED: route=" + entry + "_" + scene + "=" + target + "\\r?$", "m")
     );
 }
 
@@ -1407,41 +1425,35 @@ ui.v_scene_locked.click(() => { voiceScene = "locked"; renderUi(); });
 ui.p_scene_unlocked.click(() => { powerScene = "unlocked"; renderUi(); });
 ui.p_scene_locked.click(() => { powerScene = "locked"; renderUi(); });
 
-ui.btn_test_voice.click(() => {
-    const t = getEntrySceneTarget("voice", voiceScene);
-    if (t === "off") {
-        toast("语音·" + sceneTitle(voiceScene) + " 当前为原厂小布");
+function testRoute(entry, scene, label) {
+    const target = getEntrySceneTarget(entry, scene);
+    if (target === "off") {
+        toast(label + "·" + sceneTitle(scene) + " 当前为原厂小布");
         return;
     }
-    toast("测试 语音·" + sceneTitle(voiceScene) + "：" + fullLabel(t));
-    threads.start(() => { runShizuku("sh " + LG_SCRIPT + " test voice " + voiceScene); });
-});
+    runActionAsync("sh " + LG_SCRIPT + " test " + entry + " " + scene,
+        "已触发" + label + "测试 · " + fullLabel(target),
+        new RegExp("^TEST_DONE \\(target=" + target + " mode=(app_xhigh|voice_xhigh|off)\\)\\r?$", "m"));
+}
 
-ui.btn_test_power.click(() => {
-    const t = getEntrySceneTarget("power", powerScene);
-    if (t === "off") {
-        toast("电源键·" + sceneTitle(powerScene) + " 当前为原厂小布");
-        return;
-    }
-    toast("测试 电源键·" + sceneTitle(powerScene) + "：" + fullLabel(t));
-    threads.start(() => { runShizuku("sh " + LG_SCRIPT + " test power " + powerScene); });
-});
+ui.btn_test_voice.click(() => testRoute("voice", voiceScene, "语音"));
+ui.btn_test_power.click(() => testRoute("power", powerScene, "电源键"));
 
 ui.v_chatgpt_session.click(() => setRouteTarget("voice", voiceScene, "chatgpt_session"));
 ui.v_gemini_session.click(() => setRouteTarget("voice", voiceScene, "gemini_session"));
-ui.v_chatgpt_voice.click(() => setRouteTarget("voice", voiceScene, voiceScene === "locked" ? "chatgpt_vscreen" : "chatgpt_voice"));
+ui.v_chatgpt_voice.click(() => setRouteTarget("voice", voiceScene, voiceRouteTarget("voice", voiceScene)));
 ui.v_off.click(() => setRouteTarget("voice", voiceScene, "off"));
 
 ui.p_chatgpt_session.click(() => setRouteTarget("power", powerScene, "chatgpt_session"));
 ui.p_gemini_session.click(() => setRouteTarget("power", powerScene, "gemini_session"));
-ui.p_chatgpt_voice.click(() => setRouteTarget("power", powerScene, powerScene === "locked" ? "chatgpt_vscreen" : "chatgpt_voice"));
+ui.p_chatgpt_voice.click(() => setRouteTarget("power", powerScene, voiceRouteTarget("power", powerScene)));
 ui.p_off.click(() => setRouteTarget("power", powerScene, "off"));
 
 Object.keys(xhighOptions).forEach(mode => {
     ui["xhigh_" + mode].click(() => runActionAsync(
         "sh " + LG_SCRIPT + " set-xhigh " + mode,
         "ChatGPT 全屏 · " + xhighOptions[mode].label,
-        "CONFIG_SAVED: VOICE_XHIGH_MODE=" + mode
+        new RegExp("^CONFIG_SAVED: VOICE_XHIGH_MODE=" + mode + "\\r?$", "m")
     ));
 });
 
@@ -1454,7 +1466,8 @@ ui.sb_delay.setOnSeekBarChangeListener({
     onStopTrackingTouch: function (seekbar) {
         if (isSyncingUi) return;
         const d = progressToDelay(seekbar.getProgress());
-        runActionAsync("sh " + LG_SCRIPT + " set-delay " + d, "延迟 " + d + "s");
+        runActionAsync("sh " + LG_SCRIPT + " set-delay " + d, "延迟 " + d + "s",
+            new RegExp("^CONFIG_SAVED: [^\\r\\n]* delay=" + d.replace(".", "\\.") + "\\r?$", "m"));
     }
 });
 
@@ -1463,4 +1476,5 @@ ui.btn_copy_log.click(() => {
     toast("已复制");
 });
 
+ui.emitter.on("resume", () => fetchStatusAsync(null));
 fetchStatusAsync(null);
