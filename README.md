@@ -80,6 +80,8 @@ coloros-breeno-to-chatgpt/
 ├── controller/
 │   ├── ChatGPT语音唤醒控制器.js             # AutoJs6 + Shizuku 手机端图形控制面板
 │   └── ChatGPT语音唤醒一键恢复.js           # 免 Root 开机自动恢复 / 桌面一键静默启动脚本
+├── docs/
+│   └── HANDOVER.md                         # 架构设计、底层契约、踩坑实录与维护交接手册
 ├── scripts/
 │   ├── install.ps1                         # Windows PowerShell 一键部署脚本
 │   ├── install.sh                          # macOS / Linux / Git Bash 一键部署脚本
@@ -242,6 +244,8 @@ sh /data/local/tmp/breeno2chatgpt.sh test-xhigh                   # 按当前设
 ---
 
 ## 本机重编与回归测试
+
+> 如需了解完整的系统架构、ChatGPT APK / Android 16 Binder 底层契约、性能演进账本、踩坑实录与后续接手指南，请参阅 **[docs/HANDOVER.md](docs/HANDOVER.md)**。
 
 指定 R8/D8 JAR，或使用 `D8_BIN`、`ANDROID_SDK_ROOT` / `ANDROID_HOME` 下的 `build-tools`、PATH 中的 `d8`。编译成功后 `build.sh` 才替换 DEX。
 
