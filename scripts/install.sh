@@ -6,6 +6,7 @@ root_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 adb_bin=${ADB_BIN:-adb}
 dex="$root_dir/vdisplay/vdisplay.dex"
 controller="$root_dir/controller/ChatGPT语音唤醒控制器.js"
+boot_helper="$root_dir/controller/ChatGPT语音唤醒一键恢复.js"
 command -v "$adb_bin" >/dev/null || { echo "未找到 adb。请安装 Platform-Tools 或设置 ADB_BIN。" >&2; exit 1; }
 [ -s "$dex" ] || { echo "缺少 $dex，请先编译虚拟屏助手。" >&2; exit 1; }
 
@@ -46,5 +47,9 @@ stage=
 "$adb_bin" -s "$serial" shell 'mkdir -p /sdcard/脚本 /sdcard/Download'
 "$adb_bin" -s "$serial" push "$(host_path "$controller")" "/sdcard/脚本/ChatGPT语音唤醒控制器.js"
 "$adb_bin" -s "$serial" push "$(host_path "$controller")" "/sdcard/Download/ChatGPT语音唤醒控制器.js"
+if [ -f "$boot_helper" ]; then
+    "$adb_bin" -s "$serial" push "$(host_path "$boot_helper")" "/sdcard/脚本/ChatGPT语音唤醒一键恢复.js"
+    "$adb_bin" -s "$serial" push "$(host_path "$boot_helper")" "/sdcard/Download/ChatGPT语音唤醒一键恢复.js"
+fi
 
-echo "部署完成。请在 AutoJs6 中导入控制器，并按需创建桌面快捷方式。"
+echo "部署完成。请在 AutoJs6 中导入控制器与一键恢复脚本，按需创建快捷方式或开机任务。"

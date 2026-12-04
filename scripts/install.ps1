@@ -4,6 +4,7 @@ $RootDir = Split-Path -Parent $PSScriptRoot
 $Adb = if ($env:ADB_BIN) { $env:ADB_BIN } else { "adb" }
 $Dex = Join-Path $RootDir "vdisplay\vdisplay.dex"
 $Controller = Join-Path $RootDir "controller\ChatGPT语音唤醒控制器.js"
+$BootHelper = Join-Path $RootDir "controller\ChatGPT语音唤醒一键恢复.js"
 
 function Invoke-Adb {
     & $Adb @args
@@ -57,4 +58,8 @@ Invoke-Adb @DeviceArgs push $Dex "$Stage/vdisplay.dex.new"
 Invoke-Adb @DeviceArgs shell 'mkdir -p /sdcard/脚本 /sdcard/Download'
 Invoke-Adb @DeviceArgs push $Controller '/sdcard/脚本/ChatGPT语音唤醒控制器.js'
 Invoke-Adb @DeviceArgs push $Controller '/sdcard/Download/ChatGPT语音唤醒控制器.js'
-Write-Host "部署完成。请在 AutoJs6 中导入控制器，并按需创建桌面快捷方式。"
+if (Test-Path -LiteralPath $BootHelper -PathType Leaf) {
+    Invoke-Adb @DeviceArgs push $BootHelper '/sdcard/脚本/ChatGPT语音唤醒一键恢复.js'
+    Invoke-Adb @DeviceArgs push $BootHelper '/sdcard/Download/ChatGPT语音唤醒一键恢复.js'
+}
+Write-Host "部署完成。请在 AutoJs6 中导入控制器与一键恢复脚本，按需创建快捷方式或开机任务。"

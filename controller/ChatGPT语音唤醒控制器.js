@@ -11,6 +11,8 @@
 // ============================================================================
 
 const LG_SCRIPT = "/data/local/tmp/breeno2chatgpt.sh";
+const SHIZUKU_PKG = "moe.shizuku.privileged.api";
+const SHIZUKU_START_ACTION = "moe.shizuku.privileged.api.START";
 const BG_CACHE_PATH = new java.io.File(context.getFilesDir(), "breeno2chatgpt-wallpaper.jpg").getAbsolutePath();
 const REQ_PICK_BG = 10421;
 let isDestroyed = false;
@@ -1324,10 +1326,10 @@ function renderUi() {
             ui.sum_p_val.setText("--");
             ui.sum_v_sub.setText("锁屏 · --");
             ui.sum_p_sub.setText("锁屏 · --");
-            ui.status_subline.setText("请先打开 Shizuku 启动服务并授权给 AutoJs6");
-            ui.btn_toggle.setBackground(toggleGlassIdle);
-            ui.btn_toggle_t.setTextColor(LGColor.parseColor(dark ? "#F8FAFC" : "#0F172A"));
-            ui.btn_toggle_t.setText("重新检测");
+            ui.status_subline.setText("重启后点下方按钮自动唤醒 Shizuku 并启动热引擎");
+            ui.btn_toggle.setBackground(toggleGlassActive);
+            ui.btn_toggle_t.setTextColor(LGColor.parseColor(dark ? "#FFFFFF" : "#0B1324"));
+            ui.btn_toggle_t.setText("唤醒 Shizuku 并启动");
             ui.log_view.setText(state.errorMsg || "连接失败");
             return;
         }
@@ -1504,9 +1506,80 @@ ui.btn_theme.click(() => {
 
 ui.btn_refresh.click(() => fetchStatusAsync("已刷新"));
 
+function wakeShizukuAndStartAsync() {
+    if (isDestroyed) return false;
+    if (isBusy) {
+        toast("请稍候...");
+        return false;
+    }
+    isBusy = true;
+    toast("正在唤醒 Shizuku 并启动热引擎...");
+    let started = false;
+    try {
+        threads.start(function () {
+            let scheduled = false;
+            try {
+                try {
+                    const wakeIntent = new LGIntent(SHIZUKU_START_ACTION);
+                    wakeIntent.setPackage(SHIZUKU_PKG);
+                    context.sendBroadcast(wakeIntent);
+                } catch (e) {}
+                let ready = false;
+                let status = { ok: false, out: "" };
+                const deadline = Date.now() + 15000;
+                while (!isDestroyed && Date.now() < deadline) {
+                    status = runShizuku("sh " + LG_SCRIPT + " status");
+                    if (status.ok && /^STATUS=(?:RUNNING|STOPPED)\b/m.test(status.out)) {
+                        ready = true;
+                        break;
+                    }
+                    sleep(1200);
+                }
+                let action = null;
+                if (ready && !/^STATUS=RUNNING\b/m.test(status.out)) {
+                    action = runShizuku("sh " + LG_SCRIPT + " start");
+                    status = runShizuku("sh " + LG_SCRIPT + " status");
+                }
+                if (!isDestroyed) {
+                    scheduled = true;
+                    runUi(function () {
+                        try {
+                            state.shizukuOk = status.ok && readStatus(status.out);
+                            state.errorMsg = state.shizukuOk ? "" : (status.out || "未连上 Shizuku，请检查无线调试或手动打开 Shizuku");
+                            renderUi();
+                            if (!state.shizukuOk) {
+                                toast("自动唤醒超时，正在为你打开 Shizuku...");
+                                try { app.launchPackage(SHIZUKU_PKG); } catch (e) {}
+                            } else if (action && (!action.ok || !/^STARTED \(pid=\d+,/m.test(action.out))) {
+                                toast("Shizuku 已连接，但启动失败：" + (action.out || ""));
+                            } else {
+                                toast(state.running ? "Shizuku 与热引擎已就绪" : "Shizuku 已连接");
+                            }
+                        } finally {
+                            isBusy = false;
+                            flushPendingDelay();
+                        }
+                    });
+                }
+            } finally {
+                if (!scheduled) {
+                    isBusy = false;
+                    postUi(flushPendingDelay, 0);
+                }
+            }
+        });
+        started = true;
+    } catch (e) {
+        if (!isDestroyed) toast("无法启动唤醒流程：" + e);
+    } finally {
+        if (!started) isBusy = false;
+    }
+    return started;
+}
+
 ui.btn_toggle.click(() => {
     if (!state.shizukuOk) {
-        fetchStatusAsync("已重新检测");
+        wakeShizukuAndStartAsync();
         return;
     }
     if (state.running) {

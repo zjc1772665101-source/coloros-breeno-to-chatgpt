@@ -78,7 +78,8 @@ coloros-breeno-to-chatgpt/
 │   ├── VDisplayHelperTest.java             # 纯 JDK 离线测试
 │   └── vdisplay.dex                        # 随仓库提供的预编译产物
 ├── controller/
-│   └── ChatGPT语音唤醒控制器.js             # AutoJs6 + Shizuku 手机端图形控制面板
+│   ├── ChatGPT语音唤醒控制器.js             # AutoJs6 + Shizuku 手机端图形控制面板
+│   └── ChatGPT语音唤醒一键恢复.js           # 免 Root 开机自动恢复 / 桌面一键静默启动脚本
 ├── scripts/
 │   ├── install.ps1                         # Windows PowerShell 一键部署脚本
 │   ├── install.sh                          # macOS / Linux / Git Bash 一键部署脚本
@@ -188,12 +189,15 @@ DEX 按需连接 `UiAutomation`，以约 110ms 的节奏观察控件树。引擎
 
 ---
 
-### 第四步：手机重启后如何恢复（5 秒，无需连电脑）
+### 第四步：手机重启后如何恢复（0 点击全自动 / 1 键静默恢复，无需连电脑）
 
-- **脚本文件永久保留**：`/data/local/tmp/breeno2chatgpt.sh` 与 `/sdcard/脚本/ChatGPT语音唤醒控制器.js` 不会因重启丢失。
-- **后台守护会随重启退出**（免 Root 的正常系统限制），重启手机后只需两步恢复：
-  1. 打开 **Shizuku**（通过无线调试启动服务）；
-  2. 点击桌面的 **ChatGPT语音唤醒控制器** 快捷方式 → 点 **「启动四场景助理转发」**。
+- **脚本文件永久保留**：`/data/local/tmp/breeno2chatgpt.sh`、`vdisplay.dex` 与两个 AutoJs6 脚本均不会因重启丢失。
+- **方案 A：0 点击全自动恢复（推荐，需 Shizuku-Next + AutoJs6）**：
+  1. 在 **Shizuku-Next** 设置中开启 **「开机自动启动」**（已授 `WRITE_SECURE_SETTINGS` 权限，重启连 Wi-Fi 后自动开无线调试并拉起服务）；
+  2. 在 **AutoJs6** 中找到 `ChatGPT语音唤醒一键恢复.js`（建议导入私有目录后操作）→ 菜单 → **定时任务** → 选 **「特定事件触发 → 开机启动」**，并允许 AutoJs6 自启动与完全后台行为；
+  3. 以后每次手机重启连上 Wi-Fi，AutoJs6 会自动触发恢复脚本，静默唤醒 Shizuku-Next 并幂等拉起常驻热引擎，完成后自动退出（零后台常驻耗电）。
+- **方案 B：1 键恢复（不开机自启或未连 Wi-Fi 时）**：
+  - 点击桌面 **ChatGPT语音唤醒一键恢复** 快捷方式，或直接打开 **ChatGPT语音唤醒控制器** 点 **「唤醒 Shizuku 并启动」**，自动唤醒 Shizuku-Next 并一键拉起热引擎（原版 Shizuku 未响应广播时会自动跳转 Shizuku 页面）。
 
 ---
 
