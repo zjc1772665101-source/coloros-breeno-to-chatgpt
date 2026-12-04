@@ -381,9 +381,9 @@ public class VDisplayHelper {
         } else if ("vscreen".equals(cmd) || "vscreen_test".equals(cmd)) {
             boolean testOnly = "vscreen_test".equals(cmd);
             String subMode = args.length > 1 ? args[1] : "app_xhigh";
-            int w = args.length > 2 ? Integer.parseInt(args[2]) : 1240;
-            int h = args.length > 3 ? Integer.parseInt(args[3]) : 2772;
-            int dpi = args.length > 4 ? Integer.parseInt(args[4]) : 560;
+            int w = args.length > 2 ? Integer.parseInt(args[2]) : 720;
+            int h = args.length > 3 ? Integer.parseInt(args[3]) : 1600;
+            int dpi = args.length > 4 ? Integer.parseInt(args[4]) : 320;
             String stateDir = "/data/local/tmp/breeno2chatgpt.state/";
             String stateFile = args.length > 5 ? args[5] : stateDir + "vdisplay.state";
             String stopFile = args.length > 6 ? args[6] : stateDir + "vdisplay.stop";
@@ -846,7 +846,7 @@ public class VDisplayHelper {
     private static UiSnapshot awaitSlider(VoiceUi ui, long deadline) throws InterruptedException {
         UiSnapshot snap = ui.snapshot();
         while (!ui.stopped() && ui.now() < deadline && snap.sliderBar == null) {
-            ui.pause(110);
+            ui.pause(80);
             snap = ui.snapshot();
         }
         return snap;
@@ -888,7 +888,7 @@ public class VDisplayHelper {
         int position = 725;
         for (int attempt = 0; attempt < 5 && !ui.stopped() && ui.now() < deadline; attempt++) {
             while (!ui.stopped() && ui.now() < deadline && !snap.hasEffortControls()) {
-                ui.pause(110);
+                ui.pause(80);
                 snap = ui.snapshot();
             }
             if (ui.stopped() || !snap.hasEffortControls()) break;
@@ -917,7 +917,7 @@ public class VDisplayHelper {
                 // A changed layout can select Pro even if the injection reports failure.
                 mayBePro.set(true);
                 if (!tapSlider(ui, snap.sliderBar, position)) break;
-                ui.pause(220);
+                ui.pause(160);
                 snap = ui.snapshot();
             }
             if (snap.sliderBar != null && "pro".equals(snap.sliderLabelLevel)) continue;
@@ -930,7 +930,7 @@ public class VDisplayHelper {
             if (snap.sliderBar != null && closeSlider(ui, snap)) {
                 long verify = Math.min(deadline, ui.now() + 1000);
                 while (!ui.stopped() && ui.now() < verify) {
-                    ui.pause(110);
+                    ui.pause(80);
                     snap = ui.snapshot();
                     if (snap.sliderBar == null && snap.effortBtn != null) break;
                 }
@@ -990,7 +990,7 @@ public class VDisplayHelper {
     }
 
     private static boolean startChatGpt(int display, String url, BooleanSupplier stopped) {
-        List<String> args = new ArrayList<>(java.util.Arrays.asList("am", "start"));
+        List<String> args = new ArrayList<>(java.util.Arrays.asList("cmd", "activity", "start-activity"));
         if (display > 0) {
             args.add("--display");
             args.add(Integer.toString(display));
@@ -1003,46 +1003,51 @@ public class VDisplayHelper {
 
     static boolean enterFreshChatVoice(VoiceUi ui, long timeoutMs, Runnable startingVoice) throws InterruptedException {
         long deadline = ui.now() + timeoutMs;
-        ui.pause(250);
+        ui.pause(100);
         boolean clickedStart = false;
         long retryAt = 0;
         long homeSince = -1;
-        long voiceSince = -1;
+        int homeFrames = 0;
+        int voiceFrames = 0;
         while (!ui.stopped() && ui.now() < deadline) {
             UiSnapshot snap = ui.snapshot();
             if (snap.newChatBtn != null || snap.inExistingChat) {
                 clickedStart = false;
-                homeSince = voiceSince = -1;
+                homeSince = -1;
+                homeFrames = voiceFrames = 0;
                 if (!snap.inVoice() && ui.now() >= retryAt && tap(ui, snap.newChatBtn)) {
-                    retryAt = ui.now() + 700;
-                    ui.pause(250);
+                    retryAt = ui.now() + 600;
+                    ui.pause(160);
                     continue;
                 }
             } else if (snap.inVoice()) {
                 homeSince = -1;
+                homeFrames = 0;
                 if (clickedStart && snap.hasEffortControls()) {
-                    if (voiceSince < 0) voiceSince = ui.now();
-                    if (ui.now() - voiceSince >= 450) return true;
+                    if (++voiceFrames >= 2) return true;
                 } else {
-                    voiceSince = -1;
+                    voiceFrames = 0;
                 }
             } else {
-                voiceSince = -1;
+                voiceFrames = 0;
                 if (snap.startBtn == null) {
                     homeSince = -1;
+                    homeFrames = 0;
                 } else {
                     if (homeSince < 0) homeSince = ui.now();
-                    if (ui.now() >= retryAt && ui.now() - homeSince >= 450) {
+                    homeFrames++;
+                    if (ui.now() >= retryAt && homeFrames >= 2 && ui.now() - homeSince >= 240) {
                         startingVoice.run();
                         if (tap(ui, snap.startBtn)) {
                             clickedStart = true;
                             homeSince = -1;
-                            retryAt = ui.now() + 1500;
+                            homeFrames = 0;
+                            retryAt = ui.now() + 1400;
                         }
                     }
                 }
             }
-            ui.pause(110);
+            ui.pause(80);
         }
         if (!ui.stopped()) log("FRESH_VOICE_UNCONFIRMED: no verified new chat voice UI");
         return false;
@@ -1055,7 +1060,7 @@ public class VDisplayHelper {
         UiaSession[] session = new UiaSession[1];
         Runnable cleanup = () -> {
             synchronized (session) {
-                if (session[0] != null && cleaned.compareAndSet(false, true)) session[0].close();
+                if (cleaned.compareAndSet(false, true) && session[0] != null) session[0].close();
             }
         };
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
@@ -1063,22 +1068,36 @@ public class VDisplayHelper {
             try { finished.await(1400, TimeUnit.MILLISECONDS); }
             catch (InterruptedException e) { Thread.currentThread().interrupt(); }
         }, "b2c-main-cleanup"));
+        FutureTask<UiaSession> uiaTask = null;
         try {
             if (!isMainScreenUnlocked(stopped)) {
                 log("MAIN_LOCKED_FALLBACK_VOICE");
                 return startChatGpt(0, VOICE_URL, stopped) ? 0 : 1;
             }
-            synchronized (session) {
-                session[0] = UiaSession.connect(stopped);
-            }
-            VoiceUi ui = new AndroidVoiceUi(session[0], 0, null, stopped);
+            uiaTask = new FutureTask<>(() -> {
+                UiaSession connected = UiaSession.connect(stopped);
+                synchronized (session) {
+                    if (cleaned.get() || stopped.getAsBoolean()) {
+                        connected.close();
+                        throw new InterruptedException("UiAutomation cancelled");
+                    }
+                    session[0] = connected;
+                }
+                return connected;
+            });
+            Thread uiaThread = new Thread(uiaTask, "b2c-main-uia-connect");
+            uiaThread.setDaemon(true);
+            uiaThread.start();
             if (!startChatGpt(0, appMode ? NEW_CHAT_URL : VOICE_URL, stopped)) return 1;
+            UiaSession automation = uiaTask.get();
+            VoiceUi ui = new AndroidVoiceUi(automation, 0, null, stopped);
             if (appMode && !enterFreshChatVoice(ui, 8000, () -> {})) return 1;
             return ensureVoiceEffortXhigh(ui, appMode ? 8000 : 10000) == EffortResult.XHIGH ? 0 : 1;
         } catch (Exception e) {
             log("MAIN_FLOW_ERROR: " + e);
             return 1;
         } finally {
+            if (uiaTask != null) uiaTask.cancel(true);
             try { cleanup.run(); } finally { finished.countDown(); }
         }
     }
@@ -1169,10 +1188,17 @@ public class VDisplayHelper {
             wakeVirtualDisplay(power, display);
         }
 
-        synchronized UiaSession openUia() throws Exception {
-            if (stopped()) throw new InterruptedException("virtual display cancelled");
-            uia = UiaSession.connect(this::stopped);
-            return uia;
+        UiaSession openUia() throws Exception {
+            if (stopped() || cleaned.get()) throw new InterruptedException("virtual display cancelled");
+            UiaSession connected = UiaSession.connect(this::stopped);
+            synchronized (this) {
+                if (stopped() || cleaned.get()) {
+                    connected.close();
+                    throw new InterruptedException("virtual display cancelled");
+                }
+                uia = connected;
+                return connected;
+            }
         }
 
         synchronized boolean activate(EffortResult effort) throws IOException {
@@ -1285,13 +1311,21 @@ public class VDisplayHelper {
             session.cleanup(!"HANDOFF_TO_MAIN_DISPLAY".equals(session.reason));
         }, "b2c-vscreen-cleanup"));
 
+        FutureTask<UiaSession> uiaTask = null;
         try {
             session.open(w, h, dpi);
             if (session.stopped()) return 0;
             int display = session.display;
-            UiaSession automation = session.openUia();
-            VoiceUi ui = new AndroidVoiceUi(automation, display, session.power, session::stopped);
-            execOut(session::stopped, "cmd", "appops", "set", CHATGPT_PKG, "PLAY_AUDIO", "allow");
+            // 建屏后立即并行连接 UiAutomation 与放行 PLAY_AUDIO，主线程第一时间拉起 ChatGPT。
+            Thread appOpsThread = new Thread(
+                    () -> execOut(session::stopped, "cmd", "appops", "set", CHATGPT_PKG, "PLAY_AUDIO", "allow"),
+                    "b2c-appops");
+            appOpsThread.setDaemon(true);
+            appOpsThread.start();
+            uiaTask = new FutureTask<>(session::openUia);
+            Thread uiaThread = new Thread(uiaTask, "b2c-vscreen-uia-connect");
+            uiaThread.setDaemon(true);
+            uiaThread.start();
             boolean appMode = !"voice_xhigh".equals(mode);
             // /voice can start the service asynchronously, even during a stop request.
             session.mayOwnVoice = !appMode;
@@ -1299,6 +1333,8 @@ public class VDisplayHelper {
                 session.reason = "START_FAILED";
                 return 1;
             }
+            UiaSession automation = uiaTask.get();
+            VoiceUi ui = new AndroidVoiceUi(automation, display, session.power, session::stopped);
             if (appMode && !enterFreshChatVoice(ui, 9000, () -> session.mayOwnVoice = true)) {
                 session.reason = "FRESH_VOICE_UNCONFIRMED";
                 return 1;
@@ -1320,7 +1356,7 @@ public class VDisplayHelper {
                     }
                     return session.activate(effort) ? keepVscreenAlive(session) : 0;
                 }
-                ui.pause(200);
+                ui.pause(120);
             }
             session.reason = "VOICE_NOT_STARTED";
             return 1;
@@ -1330,6 +1366,7 @@ public class VDisplayHelper {
             log("VSCREEN_ERROR: " + e);
             return 1;
         } finally {
+            if (uiaTask != null) uiaTask.cancel(true);
             if (!session.cleaned.get()) session.reason = exitReason(session.reason, session.stopped(), sStopRequested);
             try {
                 session.cleanup(!"HANDOFF_TO_MAIN_DISPLAY".equals(session.reason));

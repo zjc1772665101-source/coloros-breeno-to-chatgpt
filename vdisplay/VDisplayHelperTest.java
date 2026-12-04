@@ -133,7 +133,7 @@ public class VDisplayHelperTest {
         FakeUi cancelled = new FakeUi(VDisplayHelper.UiSnapshot::new);
         cancelled.stopAt = 100;
         equal(VDisplayHelper.EffortResult.NOT_CONFIRMED, VDisplayHelper.ensureVoiceEffortXhigh(cancelled, 8000));
-        equal(110L, cancelled.now());
+        equal(160L, cancelled.now());
 
         FakeUi cancelledAfterTap = new FakeUi(() -> slider("ambiguous"));
         cancelledAfterTap.onTap = (x, y) -> {
@@ -169,7 +169,7 @@ public class VDisplayHelperTest {
         equal(List.of(NEW.cx(), START.cx()), fresh.taps);
 
         FakeUi delayedOldChat = new FakeUi(() -> home(false, false));
-        delayedOldChat.current = () -> home(delayedOldChat.now() >= 550, false);
+        delayedOldChat.current = () -> home(delayedOldChat.now() >= 250, false);
         equal(false, VDisplayHelper.enterFreshChatVoice(delayedOldChat, 3000, () -> {}));
         equal(List.of(), delayedOldChat.taps);
 

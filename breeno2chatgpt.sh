@@ -332,15 +332,12 @@ launch_chatgpt_vscreen() {
         launch_chatgpt_session
         return
     fi
-    size=$(timeout -k 0.1 2 wm size 2>/dev/null | awk -F': ' '/^(Override|Physical) size: [0-9]+x[0-9]+$/ { size=$2 } END { print size }')
-    size=${size:-1240x2772}
-    density=$(timeout -k 0.1 2 wm density 2>/dev/null | awk '/^(Override|Physical) density: [0-9]+$/ { dpi=$NF } END { print dpi ? dpi : 560 }')
     vmode=$VOICE_XHIGH_MODE
     [ "$vmode" = voice_xhigh ] || vmode=app_xhigh
     atomic_write "$VDISPLAY_STOP_FILE" "" || return 1
-    log_msg "启动虚拟屏（$size@$density, $vmode）"
+    log_msg "启动虚拟屏（720x1600@320, $vmode）"
     CLASSPATH=$VDISPLAY_DEX nohup app_process64 /system/bin VDisplayHelper vscreen "$vmode" \
-        "${size%x*}" "${size#*x}" "$density" "$VDISPLAY_STATE_FILE" "$VDISPLAY_STOP_FILE" \
+        720 1600 320 "$VDISPLAY_STATE_FILE" "$VDISPLAY_STOP_FILE" \
         </dev/null >"$STATE_DIR/vdisplay.log" 2>&1 8>&- 9>&- &
     started_pid=$!
     attempt=0
@@ -395,7 +392,8 @@ trigger_handoff() {
 do_handoff() {
     log_msg "命中 [$1] -> 停止小布并拉起 $2 (delay=${HANDOFF_DELAY}s)"
     timeout -k 0.5 5 am force-stop com.heytap.speechassist >/dev/null 2>&1 || return 1
-    sleep "$HANDOFF_DELAY"
+    # 虚拟屏需冷启进程并建屏，天然长于交接延迟，无需额外 sleep。
+    [ "$2" = chatgpt_vscreen ] || sleep "$HANDOFF_DELAY"
     launch_target "$2" || { log_msg "转发失败 ($2)"; return 1; }
     log_msg "转发完成 ($2)"
 }
