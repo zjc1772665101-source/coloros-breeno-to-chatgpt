@@ -515,21 +515,28 @@ ui.layout(
                             </vertical>
                         </horizontal>
                         <horizontal w="*" marginTop="8dp">
-                            <vertical id="v_chatgpt_voice" layout_weight="1" marginRight="5dp" padding="16dp 14dp" clickable="true">
+                            <vertical id="v_chatgpt_voice" w="0dp" layout_weight="1" marginRight="5dp" padding="16dp 14dp" clickable="true">
                                 <horizontal gravity="center_vertical">
                                     <text id="v_chatgpt_voice_t" text="ChatGPT 全屏" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
                                     <view id="v_chatgpt_voice_dot" w="6dp" h="6dp" visibility="invisible" />
                                 </horizontal>
-                                <text id="v_chatgpt_voice_s" text="官方 /voice 页" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
+                                <text id="v_chatgpt_voice_s" text="首轮极高 · xhigh" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
                             </vertical>
-                            <vertical id="v_off" layout_weight="1" marginLeft="5dp" padding="16dp 14dp" clickable="true">
+                            <vertical id="v_chatgpt_vscreen" w="0dp" layout_weight="1" marginLeft="5dp" padding="16dp 14dp" clickable="true">
                                 <horizontal gravity="center_vertical">
-                                    <text id="v_off_t" text="原厂小布" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
-                                    <view id="v_off_dot" w="6dp" h="6dp" visibility="invisible" />
+                                    <text id="v_chatgpt_vscreen_t" text="ChatGPT 后台" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
+                                    <view id="v_chatgpt_vscreen_dot" w="6dp" h="6dp" visibility="invisible" />
                                 </horizontal>
-                                <text id="v_off_s" text="不拦截，保留小布" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
+                                <text id="v_chatgpt_vscreen_s" text="不切前台 · 同时用别的应用" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
                             </vertical>
                         </horizontal>
+                        <vertical id="v_off" w="*" marginTop="8dp" padding="16dp 12dp" clickable="true">
+                            <horizontal gravity="center_vertical">
+                                <text id="v_off_t" text="原厂小布" textSize="13sp" textStyle="bold" textColor="#F8FAFC" />
+                                <text id="v_off_s" text="不拦截，保留小布" textSize="11sp" textColor="#94A3B8" marginLeft="10dp" layout_weight="1" />
+                                <view id="v_off_dot" w="6dp" h="6dp" visibility="invisible" />
+                            </horizontal>
+                        </vertical>
                     </vertical>
 
                     {/* 卡片 3：长按电源键目标 */}
@@ -565,21 +572,28 @@ ui.layout(
                             </vertical>
                         </horizontal>
                         <horizontal w="*" marginTop="8dp">
-                            <vertical id="p_chatgpt_voice" layout_weight="1" marginRight="5dp" padding="16dp 14dp" clickable="true">
+                            <vertical id="p_chatgpt_voice" w="0dp" layout_weight="1" marginRight="5dp" padding="16dp 14dp" clickable="true">
                                 <horizontal gravity="center_vertical">
                                     <text id="p_chatgpt_voice_t" text="ChatGPT 全屏" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
                                     <view id="p_chatgpt_voice_dot" w="6dp" h="6dp" visibility="invisible" />
                                 </horizontal>
-                                <text id="p_chatgpt_voice_s" text="官方 /voice 页" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
+                                <text id="p_chatgpt_voice_s" text="首轮极高 · xhigh" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
                             </vertical>
-                            <vertical id="p_off" layout_weight="1" marginLeft="5dp" padding="16dp 14dp" clickable="true">
+                            <vertical id="p_chatgpt_vscreen" w="0dp" layout_weight="1" marginLeft="5dp" padding="16dp 14dp" clickable="true">
                                 <horizontal gravity="center_vertical">
-                                    <text id="p_off_t" text="原厂小布" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
-                                    <view id="p_off_dot" w="6dp" h="6dp" visibility="invisible" />
+                                    <text id="p_chatgpt_vscreen_t" text="ChatGPT 后台" textSize="14sp" textStyle="bold" textColor="#F8FAFC" layout_weight="1" />
+                                    <view id="p_chatgpt_vscreen_dot" w="6dp" h="6dp" visibility="invisible" />
                                 </horizontal>
-                                <text id="p_off_s" text="不拦截，保留小布" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
+                                <text id="p_chatgpt_vscreen_s" text="不切前台 · 同时用别的应用" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
                             </vertical>
                         </horizontal>
+                        <vertical id="p_off" w="*" marginTop="8dp" padding="16dp 12dp" clickable="true">
+                            <horizontal gravity="center_vertical">
+                                <text id="p_off_t" text="原厂小布" textSize="13sp" textStyle="bold" textColor="#F8FAFC" />
+                                <text id="p_off_s" text="不拦截，保留小布" textSize="11sp" textColor="#94A3B8" marginLeft="10dp" layout_weight="1" />
+                                <view id="p_off_dot" w="6dp" h="6dp" visibility="invisible" />
+                            </horizontal>
+                        </vertical>
                     </vertical>
 
                     {/* 卡片 4：音频交接微调 */}
@@ -597,7 +611,7 @@ ui.layout(
                         </horizontal>
                     </vertical>
 
-                    <text id="sec_xhigh" text="亮屏「ChatGPT 全屏」思考强度" textSize="12sp" textStyle="bold" textColor="#94A3B8" margin="8dp 18dp 0dp 8dp" />
+                    <text id="sec_xhigh" text="ChatGPT 语音思考强度（全屏 / 后台）" textSize="12sp" textStyle="bold" textColor="#94A3B8" margin="8dp 18dp 0dp 8dp" />
                     <vertical id="card_xhigh" w="*" padding="12dp 14dp">
                         <horizontal w="*">
                             <frame id="xhigh_app_xhigh" w="0dp" layout_weight="1" marginRight="4dp" clickable="true">
@@ -660,10 +674,10 @@ ui.btn_refresh.setBackground(makeTrueLiquidGlass(ui.btn_refresh, 99, 1.0, getDar
 ui.summary_voice.setBackground(makeTrueLiquidGlass(ui.summary_voice, 18, 0.0, getDark, getHasBg));
 ui.summary_power.setBackground(makeTrueLiquidGlass(ui.summary_power, 18, 0.0, getDark, getHasBg));
 
-// 为 8 个磁贴预先绑定「未选中轻玻璃」与「选中聚焦亮玻璃」两套光学实例（完全玻璃态，无实心黑/白块！）
+// 为 10 个磁贴预先绑定「未选中轻玻璃」与「选中聚焦亮玻璃」两套光学实例（完全玻璃态，无实心黑/白块！）
 const tileIds = [
-    "v_chatgpt_session", "v_gemini_session", "v_chatgpt_voice", "v_off",
-    "p_chatgpt_session", "p_gemini_session", "p_chatgpt_voice", "p_off"
+    "v_chatgpt_session", "v_gemini_session", "v_chatgpt_voice", "v_chatgpt_vscreen", "v_off",
+    "p_chatgpt_session", "p_gemini_session", "p_chatgpt_voice", "p_chatgpt_vscreen", "p_off"
 ];
 const sceneTabIds = [
     "v_scene_unlocked", "v_scene_locked",
@@ -685,18 +699,18 @@ sceneTabIds.forEach(id => {
 const xhighOptions = {
     app_xhigh: {
         label: "首轮极高",
-        subtitle: "首轮极高 · xhigh",
-        note: "全屏和虚拟屏都从空白新聊天进入语音，再核对 6 极高。"
+        subtitle: "首轮极高 · 推荐更快",
+        note: "全屏和后台虚拟屏都从新聊天进入语音，保留上次 6 极高无需重切（实测更快更稳）。"
     },
     voice_xhigh: {
         label: "秒开再切",
-        subtitle: "秒开切极高 · xhigh",
-        note: "全屏和虚拟屏都先打开 /voice，再自动尝试切到 6 极高。"
+        subtitle: "直达 /voice 再切档",
+        note: "先打开 /voice 再尝试切到 6 极高（ChatGPT 会先重置回 Instant，切档耗时略长）。"
     },
     off: {
         label: "默认 /voice",
         subtitle: "官方默认 /voice",
-        note: "全屏直接打开 /voice。虚拟屏仍从空白新聊天进入并尝试切到 6 极高。"
+        note: "全屏直接打开 /voice。后台虚拟屏仍从新聊天进入并核对 6 极高。"
     }
 };
 Object.keys(xhighOptions).forEach(mode => {
@@ -1137,8 +1151,8 @@ function applyTextTheme() {
 [
     ui.btn_bg, ui.btn_theme, ui.btn_refresh, ui.btn_toggle, ui.btn_restart,
     ui.btn_test_voice, ui.btn_test_power, ui.btn_copy_log,
-    ui.v_chatgpt_session, ui.v_gemini_session, ui.v_chatgpt_voice, ui.v_off,
-    ui.p_chatgpt_session, ui.p_gemini_session, ui.p_chatgpt_voice, ui.p_off
+    ui.v_chatgpt_session, ui.v_gemini_session, ui.v_chatgpt_voice, ui.v_chatgpt_vscreen, ui.v_off,
+    ui.p_chatgpt_session, ui.p_gemini_session, ui.p_chatgpt_voice, ui.p_chatgpt_vscreen, ui.p_off
 ].forEach(attachSubtleTouch);
 
 applyBackgroundImage();
@@ -1201,12 +1215,12 @@ function shortLabel(target) {
     if (target === "chatgpt_session") return "ChatGPT 浮层";
     if (target === "gemini_session" || target === "gemini") return "Gemini 浮层";
     if (target === "chatgpt_voice") return "ChatGPT 全屏";
-    if (target === "chatgpt_vscreen") return "ChatGPT 虚拟屏";
+    if (target === "chatgpt_vscreen") return "GPT 后台";
     return "原厂小布";
 }
 
-function fullLabel(target) {
-    if (target === "chatgpt_vscreen") return "ChatGPT 锁屏极高";
+function fullLabel(target, scene) {
+    if (target === "chatgpt_vscreen") return scene === "locked" ? "ChatGPT 锁屏极高" : "ChatGPT 后台";
     return shortLabel(target);
 }
 
@@ -1251,16 +1265,21 @@ function getEntrySceneTarget(entry, scene) {
     return scene === "locked" ? state.powerLocked : state.powerUnlocked;
 }
 
-function voiceRouteTarget(scene) {
-    return scene === "locked" ? "chatgpt_vscreen" : "chatgpt_voice";
-}
-
-function voiceRouteTile(entry, scene, xhighSubtitle) {
-    const target = voiceRouteTarget(scene);
-    const prefix = entry === "voice" ? "v" : "p";
-    ui[prefix + "_chatgpt_voice_t"].setText(fullLabel(target));
-    ui[prefix + "_chatgpt_voice_s"].setText(target === "chatgpt_vscreen" ? "免解锁纯语音 · 再触发挂断" : xhighSubtitle);
-    return target;
+function layoutChatGptRow(prefix, scene, xhighSubtitle) {
+    const locked = scene === "locked";
+    const voiceTile = ui[prefix + "_chatgpt_voice"];
+    const bgTile = ui[prefix + "_chatgpt_vscreen"];
+    voiceTile.setVisibility(locked ? LGView.GONE : LGView.VISIBLE);
+    ui[prefix + "_chatgpt_voice_s"].setText(xhighSubtitle);
+    ui[prefix + "_chatgpt_vscreen_t"].setText(locked ? "ChatGPT 锁屏极高" : "ChatGPT 后台");
+    ui[prefix + "_chatgpt_vscreen_s"].setText(locked ? "免解锁纯语音 · 再触发挂断" : "不切前台 · 同时用别的应用");
+    try {
+        const lp = bgTile.getLayoutParams();
+        if (lp && lp.leftMargin !== undefined) {
+            lp.leftMargin = locked ? 0 : dp(5);
+            bgTile.setLayoutParams(lp);
+        }
+    } catch (e) {}
 }
 
 function renderUi() {
@@ -1283,11 +1302,11 @@ function renderUi() {
 
         ui.v_chatgpt_session_s.setText(voiceScene === "locked" ? "免解锁浮层 · 即时" : "轻快浮层 · 默认即时");
         ui.v_gemini_session_s.setText(voiceScene === "locked" ? "免解锁浮层 · 直答" : "轻快浮层 · 即问即答");
-        const voiceTile = voiceRouteTile("voice", voiceScene, xhighSub);
+        layoutChatGptRow("v", voiceScene, xhighSub);
 
         ui.p_chatgpt_session_s.setText(powerScene === "locked" ? "免解锁浮层 · 即时" : "轻快浮层 · 默认即时");
         ui.p_gemini_session_s.setText(powerScene === "locked" ? "免解锁浮层 · 直答" : "轻快浮层 · 即问即答");
-        const powerTile = voiceRouteTile("power", powerScene, xhighSub);
+        layoutChatGptRow("p", powerScene, xhighSub);
         Object.keys(xhighOptions).forEach(mode => {
             const id = "xhigh_" + mode;
             const selected = mode === state.xhighMode;
@@ -1362,13 +1381,15 @@ function renderUi() {
         const activeVoiceTarget = getEntrySceneTarget("voice", voiceScene);
         paintTile("v_chatgpt_session", activeVoiceTarget === "chatgpt_session");
         paintTile("v_gemini_session", activeVoiceTarget === "gemini_session");
-        paintTile("v_chatgpt_voice", activeVoiceTarget === voiceTile);
+        paintTile("v_chatgpt_voice", activeVoiceTarget === "chatgpt_voice");
+        paintTile("v_chatgpt_vscreen", activeVoiceTarget === "chatgpt_vscreen");
         paintTile("v_off", activeVoiceTarget === "off");
 
         const activePowerTarget = getEntrySceneTarget("power", powerScene);
         paintTile("p_chatgpt_session", activePowerTarget === "chatgpt_session");
         paintTile("p_gemini_session", activePowerTarget === "gemini_session");
-        paintTile("p_chatgpt_voice", activePowerTarget === powerTile);
+        paintTile("p_chatgpt_voice", activePowerTarget === "chatgpt_voice");
+        paintTile("p_chatgpt_vscreen", activePowerTarget === "chatgpt_vscreen");
         paintTile("p_off", activePowerTarget === "off");
 
         if (!trackingDelay && pendingDelay === null) {
@@ -1517,7 +1538,7 @@ function setRouteTarget(entry, scene, target) {
     const entryName = entry === "voice" ? "语音" : "电源键";
     runActionAsync(
         "sh " + LG_SCRIPT + " set-route " + entry + " " + scene + " " + target,
-        entryName + "·" + sceneTitle(scene) + " → " + fullLabel(target),
+        entryName + "·" + sceneTitle(scene) + " → " + fullLabel(target, scene),
         new RegExp("^CONFIG_SAVED: route=" + entry + "_" + scene + "=" + target + "\\r?$", "m")
     );
 }
@@ -1534,7 +1555,7 @@ function testRoute(entry, scene, label) {
         return;
     }
     runActionAsync("sh " + LG_SCRIPT + " test " + entry + " " + scene,
-        "已触发" + label + "测试 · " + fullLabel(target),
+        "已触发" + label + "测试 · " + fullLabel(target, scene),
         testReceipt(target));
 }
 
@@ -1547,12 +1568,14 @@ ui.btn_test_power.click(() => testRoute("power", powerScene, "电源键"));
 
 ui.v_chatgpt_session.click(() => setRouteTarget("voice", voiceScene, "chatgpt_session"));
 ui.v_gemini_session.click(() => setRouteTarget("voice", voiceScene, "gemini_session"));
-ui.v_chatgpt_voice.click(() => setRouteTarget("voice", voiceScene, voiceRouteTarget(voiceScene)));
+ui.v_chatgpt_voice.click(() => setRouteTarget("voice", voiceScene, "chatgpt_voice"));
+ui.v_chatgpt_vscreen.click(() => setRouteTarget("voice", voiceScene, "chatgpt_vscreen"));
 ui.v_off.click(() => setRouteTarget("voice", voiceScene, "off"));
 
 ui.p_chatgpt_session.click(() => setRouteTarget("power", powerScene, "chatgpt_session"));
 ui.p_gemini_session.click(() => setRouteTarget("power", powerScene, "gemini_session"));
-ui.p_chatgpt_voice.click(() => setRouteTarget("power", powerScene, voiceRouteTarget(powerScene)));
+ui.p_chatgpt_voice.click(() => setRouteTarget("power", powerScene, "chatgpt_voice"));
+ui.p_chatgpt_vscreen.click(() => setRouteTarget("power", powerScene, "chatgpt_vscreen"));
 ui.p_off.click(() => setRouteTarget("power", powerScene, "off"));
 
 Object.keys(xhighOptions).forEach(mode => {

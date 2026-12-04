@@ -45,6 +45,7 @@ public class VDisplayHelper {
     private static final int INJECT_MODE_WAIT_FOR_FINISH = 2;
 
     private static final String CHATGPT_PKG = "com.openai.chatgpt";
+    private static final String CHATGPT_MAIN_COMPONENT = CHATGPT_PKG + "/.MainActivity";
     private static final String NEW_CHAT_URL = "https://chatgpt.com/";
     private static final String VOICE_URL = "https://chatgpt.com/voice";
 
@@ -990,6 +991,16 @@ public class VDisplayHelper {
     }
 
     private static boolean startChatGpt(int display, String url, BooleanSupplier stopped) {
+        if (NEW_CHAT_URL.equals(url)) {
+            List<String> direct = new ArrayList<>(java.util.Arrays.asList("cmd", "activity", "start-activity"));
+            if (display > 0) {
+                direct.add("--display");
+                direct.add(Integer.toString(display));
+            }
+            java.util.Collections.addAll(direct, "-n", CHATGPT_MAIN_COMPONENT);
+            CommandResult directResult = execOut(stopped, direct.toArray(new String[0]));
+            if (directResult.ok()) return true;
+        }
         List<String> args = new ArrayList<>(java.util.Arrays.asList("cmd", "activity", "start-activity"));
         if (display > 0) {
             args.add("--display");
@@ -1003,40 +1014,34 @@ public class VDisplayHelper {
 
     static boolean enterFreshChatVoice(VoiceUi ui, long timeoutMs, Runnable startingVoice) throws InterruptedException {
         long deadline = ui.now() + timeoutMs;
-        ui.pause(100);
+        ui.pause(80);
         boolean clickedStart = false;
         long retryAt = 0;
         long homeSince = -1;
         int homeFrames = 0;
-        int voiceFrames = 0;
         while (!ui.stopped() && ui.now() < deadline) {
             UiSnapshot snap = ui.snapshot();
             if (snap.newChatBtn != null || snap.inExistingChat) {
                 clickedStart = false;
                 homeSince = -1;
-                homeFrames = voiceFrames = 0;
+                homeFrames = 0;
                 if (!snap.inVoice() && ui.now() >= retryAt && tap(ui, snap.newChatBtn)) {
                     retryAt = ui.now() + 600;
-                    ui.pause(160);
+                    ui.pause(140);
                     continue;
                 }
             } else if (snap.inVoice()) {
                 homeSince = -1;
                 homeFrames = 0;
-                if (clickedStart && snap.hasEffortControls()) {
-                    if (++voiceFrames >= 2) return true;
-                } else {
-                    voiceFrames = 0;
-                }
+                if (clickedStart && snap.hasEffortControls()) return true;
             } else {
-                voiceFrames = 0;
                 if (snap.startBtn == null) {
                     homeSince = -1;
                     homeFrames = 0;
                 } else {
                     if (homeSince < 0) homeSince = ui.now();
                     homeFrames++;
-                    if (ui.now() >= retryAt && homeFrames >= 2 && ui.now() - homeSince >= 240) {
+                    if (ui.now() >= retryAt && homeFrames >= 2 && ui.now() - homeSince >= 160) {
                         startingVoice.run();
                         if (tap(ui, snap.startBtn)) {
                             clickedStart = true;

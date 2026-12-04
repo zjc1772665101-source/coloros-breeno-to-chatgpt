@@ -391,8 +391,22 @@ trigger_handoff() {
 
 do_handoff() {
     log_msg "命中 [$1] -> 停止小布并拉起 $2 (delay=${HANDOFF_DELAY}s)"
+    if [ "$2" = chatgpt_vscreen ] && ! vdisplay_is_running; then
+        # 启动新虚拟屏时，并行停止小布与冷启 JVM，并在返回前回收停止结果。
+        timeout -k 0.5 5 am force-stop com.heytap.speechassist >/dev/null 2>&1 8>&- 9>&- &
+        stop_breeno_pid=$!
+        launch_rc=0
+        launch_target "$2" || launch_rc=$?
+        stop_rc=0
+        wait "$stop_breeno_pid" || stop_rc=$?
+        if [ "$launch_rc" -ne 0 ] || [ "$stop_rc" -ne 0 ]; then
+            log_msg "转发失败 ($2)"
+            return 1
+        fi
+        log_msg "转发完成 ($2)"
+        return 0
+    fi
     timeout -k 0.5 5 am force-stop com.heytap.speechassist >/dev/null 2>&1 || return 1
-    # 虚拟屏需冷启进程并建屏，天然长于交接延迟，无需额外 sleep。
     [ "$2" = chatgpt_vscreen ] || sleep "$HANDOFF_DELAY"
     launch_target "$2" || { log_msg "转发失败 ($2)"; return 1; }
     log_msg "转发完成 ($2)"

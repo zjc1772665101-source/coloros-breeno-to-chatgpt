@@ -169,7 +169,7 @@ public class VDisplayHelperTest {
         equal(List.of(NEW.cx(), START.cx()), fresh.taps);
 
         FakeUi delayedOldChat = new FakeUi(() -> home(false, false));
-        delayedOldChat.current = () -> home(delayedOldChat.now() >= 250, false);
+        delayedOldChat.current = () -> home(delayedOldChat.now() >= 170, false);
         equal(false, VDisplayHelper.enterFreshChatVoice(delayedOldChat, 3000, () -> {}));
         equal(List.of(), delayedOldChat.taps);
 
