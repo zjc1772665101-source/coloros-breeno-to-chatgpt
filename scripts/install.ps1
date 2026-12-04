@@ -33,32 +33,28 @@ if (-not $Serial) {
 }
 if ($Ready -cnotcontains $Serial) { throw "ANDROID_SERIAL 指定的设备未授权或未连接。" }
 $DeviceArgs = @("-s", $Serial)
+$Stage = "$(Invoke-Adb @DeviceArgs shell 'umask 077; mkdir -p /data/local/tmp/breeno2chatgpt.state && mktemp -d /data/local/tmp/breeno2chatgpt.state/install.XXXXXXXX')".Trim()
+if ($Stage -cnotmatch '^/data/local/tmp/breeno2chatgpt\.state/install\.[a-zA-Z0-9]+$') {
+    throw "未取得有效的设备暂存路径。"
+}
 
 $TmpSh = [IO.Path]::GetTempFileName()
 try {
     $Encoding = [Text.UTF8Encoding]::new($false)
     $Content = [IO.File]::ReadAllText((Join-Path $RootDir "breeno2chatgpt.sh"), $Encoding) -replace "`r`n", "`n"
     [IO.File]::WriteAllText($TmpSh, $Content, $Encoding)
-    # 更新前由旧版本结束自己的守护和虚拟屏。
-    Invoke-Adb @DeviceArgs shell 'if [ -f /data/local/tmp/breeno2chatgpt.sh ]; then sh /data/local/tmp/breeno2chatgpt.sh stop; fi'
-    Invoke-Adb @DeviceArgs push $TmpSh /data/local/tmp/breeno2chatgpt.sh
+    Invoke-Adb @DeviceArgs push $TmpSh "$Stage/breeno2chatgpt.sh.new"
 } finally {
     Remove-Item -LiteralPath $TmpSh -ErrorAction SilentlyContinue
 }
-Invoke-Adb @DeviceArgs push $Dex /data/local/tmp/vdisplay.dex
+Invoke-Adb @DeviceArgs push $Dex "$Stage/vdisplay.dex.new"
+& {
+    $OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $Remote = [IO.File]::ReadAllText((Join-Path $PSScriptRoot "install-remote.sh")) -replace "`r`n", "`n"
+    ($Remote + "`n# End of install commands") | & $Adb @DeviceArgs shell sh -s -- /data/local/tmp $Stage
+    if ($LASTEXITCODE -ne 0) { throw "远端升级失败，退出码 $LASTEXITCODE。" }
+}
 Invoke-Adb @DeviceArgs shell 'mkdir -p /sdcard/脚本 /sdcard/Download'
 Invoke-Adb @DeviceArgs push $Controller '/sdcard/脚本/ChatGPT语音唤醒控制器.js'
 Invoke-Adb @DeviceArgs push $Controller '/sdcard/Download/ChatGPT语音唤醒控制器.js'
-$VerifyRemote = @'
-chmod 755 /data/local/tmp/breeno2chatgpt.sh &&
-chmod 644 /data/local/tmp/vdisplay.dex &&
-test -s /data/local/tmp/vdisplay.dex &&
-sh -n /data/local/tmp/breeno2chatgpt.sh &&
-echo SYNTAX=OK &&
-sh /data/local/tmp/breeno2chatgpt.sh restart &&
-status=$(sh /data/local/tmp/breeno2chatgpt.sh status) &&
-printf "%s\n" "$status" &&
-printf "%s\n" "$status" | grep -q "^STATUS=RUNNING "
-'@
-Invoke-Adb @DeviceArgs shell (($VerifyRemote -split "\r?\n") -join " ")
 Write-Host "部署完成。请在 AutoJs6 中导入控制器，并按需创建桌面快捷方式。"

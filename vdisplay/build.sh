@@ -4,9 +4,13 @@ set -eu
 source_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 if [ -n "${R8_JAR:-}" ]; then
     if [ ! -f "$R8_JAR" ]; then echo "R8_JAR not found: $R8_JAR" >&2; exit 1; fi
-elif [ -z "${D8_BIN:-}" ] && [ -n "${ANDROID_HOME:-}" ]; then
-    for candidate in "$ANDROID_HOME"/build-tools/*/lib/d8.jar; do
-        [ ! -f "$candidate" ] || R8_JAR=$candidate
+elif [ -z "${D8_BIN:-}" ]; then
+    for sdk in "${ANDROID_SDK_ROOT:-}" "${ANDROID_HOME:-}"; do
+        [ -n "$sdk" ] || continue
+        for candidate in "$sdk"/build-tools/*/lib/d8.jar; do
+            [ ! -f "$candidate" ] || R8_JAR=$candidate
+        done
+        [ -z "${R8_JAR:-}" ] || break
     done
 fi
 if [ -z "${R8_JAR:-}" ]; then

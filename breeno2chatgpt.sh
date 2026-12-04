@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # ColorOS 16 / Android 16，供 ADB 或 Shizuku 的 shell uid 2000 运行。
 umask 077
+set -f
 
 SCRIPT_PATH=/data/local/tmp/breeno2chatgpt.sh
 PID_FILE=/data/local/tmp/breeno2chatgpt.pid
@@ -100,14 +101,16 @@ log_msg() {
 }
 
 get_wakeup_uid() {
-    cmd package list packages -U "$WAKEUP_PKG" 2>/dev/null |
+    timeout -k 0.1 1.5 cmd package list packages -U "$WAKEUP_PKG" 2>/dev/null |
         awk '$1 == "package:com.oplus.ovoicemanager.wakeup" && $2 ~ /^uid:[0-9]+$/ { sub(/^uid:/,"",$2); print $2; exit }'
 }
 
 process_args() {
     case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
     kill -0 "$1" 2>/dev/null || return 1
-    ps -o args -p "$1" 2>/dev/null | awk 'NR == 2 { print $0 " "; found = 1 } END { exit !found }'
+    args=$(COLUMNS=4096 ps -w -o args -p "$1" 2>/dev/null) ||
+        args=$(COLUMNS=4096 ps -o args -p "$1" 2>/dev/null) || return 1
+    printf '%s\n' "$args" | awk 'NR == 2 { print $0 " "; found = 1 } END { exit !found }'
 }
 
 is_script_process() {
@@ -136,7 +139,7 @@ is_running() {
 stop_process() {
     check_process=$1 stop_pid=$2 stop_kind=$3 stop_ticks=$4
     "$check_process" "$stop_pid" "$stop_kind" || return 0
-    kill "$stop_pid" 2>/dev/null || :
+    [ "${5:-}" = term_sent ] || kill "$stop_pid" 2>/dev/null || :
     while [ "$stop_ticks" -gt 0 ] && "$check_process" "$stop_pid" "$stop_kind"; do
         sleep 0.1
         stop_ticks=$((stop_ticks - 1))
@@ -150,9 +153,9 @@ stop_process() {
 
 ensure_assistant_role() {
     role_pkg=$1
-    timeout 1.5 cmd role get-role-holders "$ASSISTANT_ROLE" 2>/dev/null | grep -Fxq -- "$role_pkg" && return 0
+    timeout -k 0.1 1.5 cmd role get-role-holders "$ASSISTANT_ROLE" 2>/dev/null | grep -Fxq -- "$role_pkg" && return 0
     log_msg "热切系统默认数字助理 -> $role_pkg"
-    timeout 1.5 cmd role add-role-holder --user 0 "$ASSISTANT_ROLE" "$role_pkg" >/dev/null 2>&1 || return 1
+    timeout -k 0.1 1.5 cmd role add-role-holder --user 0 "$ASSISTANT_ROLE" "$role_pkg" >/dev/null 2>&1 || return 1
     timeout -k 0.1 1.5 sh "$SCRIPT_PATH" _await-role "$role_pkg" && return 0
     log_msg "未确认默认数字助理：$role_pkg"
     return 1
@@ -166,7 +169,7 @@ wait_for_assistant_role() {
 
 invoke_voice_session() {
     ensure_assistant_role "$1" || return 1
-    out=$(service call voiceinteraction "$VOICE_SESSION_TX_CODE" null i32 0 i32 "$VOICE_SESSION_FLAGS" i32 -1 2>&1) || return 1
+    out=$(timeout -k 0.5 5 service call voiceinteraction "$VOICE_SESSION_TX_CODE" null i32 0 i32 "$VOICE_SESSION_FLAGS" i32 -1 2>&1) || return 1
     case "$out" in
         *"00000000 00000001"*) return 0 ;;
         *) log_msg "原生 VoiceSession 未返回 true：$out"; return 1 ;;
@@ -174,7 +177,7 @@ invoke_voice_session() {
 }
 
 launch_voice_link() {
-    if out=$(am start -a android.intent.action.VIEW -d 'https://chatgpt.com/voice' "$CHATGPT_PKG" 2>&1); then
+    if out=$(timeout -k 0.5 5 am start -a android.intent.action.VIEW -d 'https://chatgpt.com/voice' "$CHATGPT_PKG" 2>&1); then
         case "$out" in *Error:*|*Exception*) ;; *) return 0 ;; esac
     fi
     log_msg "拉起 ChatGPT 全屏语音失败：$out"
@@ -182,14 +185,14 @@ launch_voice_link() {
 }
 
 screen_is_unlocked() {
-    dumpsys -t 1 power 2>/dev/null | awk '
+    timeout -k 0.1 2 dumpsys -t 1 power 2>/dev/null | awk '
         /^[[:space:]]*mWakefulness=Awake[[:space:]]*$/ { awake = 1 }
         /Display Power: state=(OFF|DOZE)/ { off = 1 }
         END { exit !(awake && !off) }' || return 1
-    dumpsys -t 1 trust 2>/dev/null | awk '
+    timeout -k 0.1 2 dumpsys -t 1 trust 2>/dev/null | awk '
         /\(current\)/ && /deviceLocked=(0|false)([,[:space:]]|$)/ { unlocked = 1 }
         END { exit !unlocked }' || return 1
-    dumpsys -t 1 window policy 2>/dev/null | awk '
+    timeout -k 0.1 2 dumpsys -t 1 window policy 2>/dev/null | awk '
         /^[[:space:]]*KeyguardServiceDelegate:?[[:space:]]*$/ { indent = match($0, /[^[:space:]]/); keyguard = 1; next }
         keyguard && NF && match($0, /[^[:space:]]/) <= indent { keyguard = 0 }
         keyguard && /^[[:space:]]*showing=false[[:space:]]*$/ { hidden = 1 }
@@ -216,7 +219,7 @@ helper_available() {
 
 stop_xhigh_worker() {
     worker_pid=$(cat "$XHIGH_PID_FILE" 2>/dev/null)
-    stop_process is_script_process "$worker_pid" _xhigh 17 || return 1
+    stop_process is_script_process "$worker_pid" _xhigh 25 || return 1
     remove_owned_pid "$XHIGH_PID_FILE" "$worker_pid"
 }
 
@@ -227,21 +230,15 @@ run_xhigh_worker() {
         sleep 0.1
     done
     [ "$(cat "$XHIGH_PID_FILE" 2>/dev/null)" = "$$" ] || return 1
-    worker_mode=$1 helper_pid= timer_pid=
-    trap 'trap - INT TERM EXIT; [ -z "$timer_pid" ] || kill "$timer_pid" 2>/dev/null; stop_process is_helper_process "$helper_pid" "$worker_mode" 10; remove_owned_pid "$XHIGH_PID_FILE" "$$"' EXIT
-    trap 'exit 1' INT TERM
-    CLASSPATH=$VDISPLAY_DEX app_process64 /system/bin VDisplayHelper "$worker_mode" > "$STATE_DIR/xhigh.log" 2>&1 &
-    helper_pid=$!
-    (
-        sleep 22 & sleeper=$!
-        trap 'kill "$sleeper" 2>/dev/null; exit 0' INT TERM
-        wait "$sleeper" || exit 0
-        log_msg "ChatGPT 全屏辅助操作超时（22s）"
-        stop_process is_helper_process "$helper_pid" "$worker_mode" 10
-    ) &
-    timer_pid=$!
+    worker_mode=$1 timeout_pid=
+    trap 'remove_owned_pid "$XHIGH_PID_FILE" "$$"' EXIT
+    trap 'trap "" INT TERM; stop_xhigh_timeout "$timeout_pid"; exit 1' INT TERM
+    timeout -k 1.5 22 env CLASSPATH="$VDISPLAY_DEX" app_process64 /system/bin VDisplayHelper "$worker_mode" \
+        > "$STATE_DIR/xhigh.log" 2>&1 8>&- 9>&- &
+    timeout_pid=$!
     rc=0
-    wait "$helper_pid" || rc=$?
+    wait "$timeout_pid" || rc=$?
+    timeout_pid=
     detail=$(grep -E 'EFFORT_|MAIN_|VOICE_LOCKED|SLIDER_|FRESH_|START_FAILED' "$STATE_DIR/xhigh.log" | tail -n 1)
     log_msg "ChatGPT 全屏辅助操作结束（$worker_mode, rc=$rc${detail:+, $detail}）"
     return "$rc"
@@ -270,25 +267,48 @@ vdisplay_is_running() {
 
 vdisplay_in_grace_period() {
     case "$vstarted" in ''|0*|*[!0-9]*) return 1 ;; esac
-    age=$(($(date +%s) - vstarted))
+    age=$(($(monotonic_seconds) - vstarted))
     [ "$age" -ge 0 ] && [ "$age" -lt 8 ]
 }
 
 stop_vdisplay() {
-    vdisplay_is_running || return 0
+    vdisplay_stop_result=VDISPLAY_IDLE
+    if ! vdisplay_is_running; then
+        [ "$vreason" = HANGUP_UNCONFIRMED ] || return 0
+        if services=$(timeout -k 0.1 2 dumpsys activity services "$CHATGPT_PKG" 2>&1); then
+            case "$services" in
+                *VoiceModeForegroundService*|*"DUMP TIMEOUT"*|*"Permission Denial"*|*"Error"*|*"Exception"*) ;;
+                *"ACTIVITY MANAGER SERVICES"*) rm -f "$VDISPLAY_STATE_FILE" "$VDISPLAY_STOP_FILE" && return 0 ;;
+            esac
+        fi
+        echo VDISPLAY_STOP_UNCONFIRMED >&2
+        return 1
+    fi
+    stopped_vpid=$vpid stopped_display=${vdisplay:-0} stopped_started=$vstarted
     atomic_write "$VDISPLAY_STOP_FILE" "$vpid" || return 1
-    ticks=30
+    ticks=44
     while [ "$ticks" -gt 0 ] && is_helper_process "$vpid" vscreen; do
         sleep 0.15
         ticks=$((ticks - 1))
     done
     if is_helper_process "$vpid" vscreen; then
-        log_msg "虚拟屏未在 4.5s 内退出，发送 TERM"
-        stop_process is_helper_process "$vpid" vscreen 15 || return 1
+        log_msg "虚拟屏未在 6.6s 内退出，发送 TERM"
+        stop_process is_helper_process "$vpid" vscreen 15 || :
     fi
     # 区分优雅挂断和被强制回收，供 CLI 和控制器报告。
-    if read_vdisplay_state && [ "$vstate" = ENDED ] && [ "$vreason" != HANGUP_UNCONFIRMED ]; then return 0; fi
+    if ! is_helper_process "$stopped_vpid" vscreen && read_vdisplay_state &&
+        [ "$vpid:$vstate" = "$stopped_vpid:ENDED" ] && [ "$vreason" != HANGUP_UNCONFIRMED ]; then
+        vdisplay_stop_result=VDISPLAY_STOPPED
+        return 0
+    fi
     log_msg "未确认虚拟屏语音已挂断（${vreason:-无结束回执}）"
+    if ! is_helper_process "$stopped_vpid" vscreen; then
+        atomic_write "$VDISPLAY_STATE_FILE" "STATE=ENDED
+PID=$stopped_vpid
+DISPLAY=$stopped_display
+STARTED=$stopped_started
+REASON=HANGUP_UNCONFIRMED"
+    fi
     echo "VDISPLAY_STOP_UNCONFIRMED" >&2
     return 1
 }
@@ -312,9 +332,9 @@ launch_chatgpt_vscreen() {
         launch_chatgpt_session
         return
     fi
-    size=$(wm size 2>/dev/null | awk -F': ' '/^(Override|Physical) size: [0-9]+x[0-9]+$/ { size=$2 } END { print size }')
+    size=$(timeout -k 0.1 2 wm size 2>/dev/null | awk -F': ' '/^(Override|Physical) size: [0-9]+x[0-9]+$/ { size=$2 } END { print size }')
     size=${size:-1240x2772}
-    density=$(wm density 2>/dev/null | awk '/^(Override|Physical) density: [0-9]+$/ { dpi=$NF } END { print dpi ? dpi : 560 }')
+    density=$(timeout -k 0.1 2 wm density 2>/dev/null | awk '/^(Override|Physical) density: [0-9]+$/ { dpi=$NF } END { print dpi ? dpi : 560 }')
     vmode=$VOICE_XHIGH_MODE
     [ "$vmode" = voice_xhigh ] || vmode=app_xhigh
     atomic_write "$VDISPLAY_STOP_FILE" "" || return 1
@@ -323,13 +343,15 @@ launch_chatgpt_vscreen() {
         "${size%x*}" "${size#*x}" "$density" "$VDISPLAY_STATE_FILE" "$VDISPLAY_STOP_FILE" \
         </dev/null >"$STATE_DIR/vdisplay.log" 2>&1 8>&- 9>&- &
     started_pid=$!
-    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    attempt=0
+    while [ "$attempt" -lt 30 ]; do
         if read_vdisplay_state && [ "$vpid" = "$started_pid" ]; then
             [ "$vstate" != ENDED ]
             return
         fi
         kill -0 "$started_pid" 2>/dev/null || break
         sleep 0.1
+        attempt=$((attempt + 1))
     done
     # $! 是这一轮尚未完成握手的子进程。
     kill "$started_pid" 2>/dev/null || :
@@ -346,7 +368,7 @@ launch_target() {
         chatgpt_session) launch_chatgpt_session ;;
         gemini_session)
             invoke_voice_session com.google.android.googlequicksearchbox ||
-                am start -n com.google.android.apps.bard/.shellapp.BardEntryPointActivity >/dev/null 2>&1
+                timeout -k 0.5 5 am start -n com.google.android.apps.bard/.shellapp.BardEntryPointActivity >/dev/null 2>&1
             ;;
         chatgpt_voice)
             if [ "$VOICE_XHIGH_MODE" = off ]; then launch_voice_link
@@ -362,7 +384,7 @@ launch_target() {
 }
 
 with_dispatch_lock() {
-    { flock -x 8 && "$@"; } 8>>"$STATE_DIR/dispatch.lock"
+    { flock -x 8 9>&- && "$@" 8>&- 9>&-; } 8>>"$STATE_DIR/dispatch.lock"
 }
 
 trigger_handoff() {
@@ -372,7 +394,7 @@ trigger_handoff() {
 
 do_handoff() {
     log_msg "命中 [$1] -> 停止小布并拉起 $2 (delay=${HANDOFF_DELAY}s)"
-    am force-stop com.heytap.speechassist >/dev/null 2>&1 || return 1
+    timeout -k 0.5 5 am force-stop com.heytap.speechassist >/dev/null 2>&1 || return 1
     sleep "$HANDOFF_DELAY"
     launch_target "$2" || { log_msg "转发失败 ($2)"; return 1; }
     log_msg "转发完成 ($2)"
@@ -388,21 +410,25 @@ match_log_event() {
         *"$WAKEUP_PKG"*|*com.heytap.speechassist*|*"PowerKey:onLongPress"*|*"Detect long press KEYCODE_POWER"*) ;;
         *) return 1 ;;
     esac
-    IFS=' ' read -r day time sender log_pid log_tid level record <<EOF
-$1
-EOF
+    set -- $1
+    [ "$#" -ge 7 ] || return 1
+    day=$1 time=$2 sender=$3
+    shift 6
+    record=$*
     case "${record%%:*}" in
         ActivityTaskManager|ActivityManager|PowerManagerService|KEYLOG_SinglePowerKeyMonitor) ;;
         *) return 1 ;;
     esac
-    # -T 从整秒开始，额外过滤连接前同一秒内的毫秒记录。
-    if [ "$day ${time%.*}" = "${LOGCAT_SINCE%.*}" ]; then
-        case "${time##*.}:${LOGCAT_SINCE##*.}" in
-            [0-9][0-9][0-9]:[0-9][0-9][0-9]) ;;
-            *) return 1 ;;
-        esac
-        [ "$((1${time##*.} - 1${LOGCAT_SINCE##*.}))" -gt 0 ] || return 1
-    fi
+    case "$day $time" in
+        [0-9][0-9]-[0-9][0-9]' '[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]) ;;
+        *) return 1 ;;
+    esac
+    # Logcat omits the year. The Dec/Jan boundary is local to this cursor.
+    case "${LOGCAT_SINCE%%-*}:${day%%-*}" in
+        12:01) ;;
+        01:12) return 1 ;;
+        *) [ "$day $time" \> "$LOGCAT_SINCE" ] || return 1 ;;
+    esac
     msg=${record#*:}
     case "$sender" in
         1000|system) ;;
@@ -413,48 +439,83 @@ EOF
            return 1 ;;
     esac
     now=$(monotonic_seconds)
-    if [ "$((now - LAST_TRIGGER_EPOCH))" -ge 0 ] && [ "$((now - LAST_TRIGGER_EPOCH))" -lt "$DEBOUNCE_SEC" ]; then
-        LAST_WAKE_MARKER=0
-        return 1
-    fi
     case "$msg" in
         *"Pkg=com.heytap.speechassist"*"LaunchedFromPackage=$WAKEUP_PKG"*) matched=voice_atm_theme ;;
-        *com.heytap.speechassist*"from uid $WAKEUP_UID "*) [ -z "$WAKEUP_UID" ] || matched=voice_atm_uid ;;
         *ACTIVATE_SPEECH_ASSIST*com.heytap.speechassist/.core.SpeechService*)
+            case "$msg " in *"callingPackage: android "*|*"callingPackage: android,"*) matched=power_speech_service ;; esac
             diff_marker=$((now - LAST_WAKE_MARKER))
-            if [ "$LAST_WAKE_MARKER" -gt 0 ] && [ "$diff_marker" -ge 0 ] && [ "$diff_marker" -le 2 ]; then matched=voice_speech_service
-            else case "$msg " in *"callingPackage: android "*|*"callingPackage: android,"*) matched=power_speech_service ;; esac
+            if [ "$matched" != power_speech_service ] || [ "$now" -ge "$POWER_PASSTHROUGH_UNTIL" ]; then
+                if [ "$LAST_WAKE_MARKER" -gt 0 ] && [ "$diff_marker" -ge 0 ] && [ "$diff_marker" -le 2 ]; then
+                    matched=voice_speech_service
+                fi
             fi
             ;;
-        *"PowerKey:onLongPress"*|*"Detect long press KEYCODE_POWER"*) matched=power_long_press ;;
+        *"PowerKey:onLongPress"*|*"Detect long press KEYCODE_POWER"*)
+            LAST_WAKE_MARKER=0
+            POWER_PASSTHROUGH_UNTIL=$((now + 2))
+            matched=power_long_press
+            ;;
+        *com.heytap.speechassist*"from uid $WAKEUP_UID "*) [ -z "$WAKEUP_UID" ] || matched=voice_atm_uid ;;
         *"$WAKEUP_PKG"*) LAST_WAKE_MARKER=$now ;;
     esac
     case "$matched" in
-        voice_*) source_kind=voice ;;
-        power_*) source_kind=power ;;
+        voice_*) source_kind=voice; LAST_WAKE_MARKER=0 ;;
+        power_*) source_kind=power; LAST_WAKE_MARKER=0 ;;
         *) return 1 ;;
     esac
 }
 
 load_debounce() {
-    LAST_TRIGGER_EPOCH=$(cat "$STATE_DIR/last_trigger.ts" 2>/dev/null)
-    case "$LAST_TRIGGER_EPOCH" in ''|*[!0-9]*) LAST_TRIGGER_EPOCH=-10 ;; esac
+    LAST_VOICE_TRIGGER=$(read_trigger voice)
+    LAST_POWER_TRIGGER=$(read_trigger power)
+}
+
+read_trigger() {
+    last=$(cat "$STATE_DIR/last_trigger.$1.ts" 2>/dev/null) || last=
+    case "$last" in ''|*[!0-9]*) last=-10 ;; esac
+    printf '%s\n' "$last"
 }
 
 process_log_event() {
     match_log_event "$1" || return 0
+    case "$source_kind" in voice) last=$LAST_VOICE_TRIGGER ;; power) last=$LAST_POWER_TRIGGER ;; esac
+    elapsed=$((now - last))
+    [ "$elapsed" -lt 0 ] || [ "$elapsed" -ge "$DEBOUNCE_SEC" ] || return 0
     load_conf
     resolve_route_target "$source_kind"
-    [ "$RESOLVED_TARGET" != off ] || return 0
-    trigger_handoff "$matched:$ROUTE_SCREEN_STATE" "$RESOLVED_TARGET" || :
-    LAST_TRIGGER_EPOCH=$(monotonic_seconds)
-    LAST_WAKE_MARKER=0
-    atomic_write "$STATE_DIR/last_trigger.ts" "$LAST_TRIGGER_EPOCH"
+    if [ "$RESOLVED_TARGET" != off ]; then
+        trigger_handoff "$matched:$ROUTE_SCREEN_STATE" "$RESOLVED_TARGET" || :
+        now=$(monotonic_seconds)
+    fi
+    case "$source_kind" in voice) LAST_VOICE_TRIGGER=$now ;; power) LAST_POWER_TRIGGER=$now ;; esac
+    atomic_write "$STATE_DIR/last_trigger.$source_kind.ts" "$now"
+}
+
+kill_daemon_children() {
+    sig=${2:-TERM}
+    for child in $(ps -A -o PID,PPID 2>/dev/null | awk -v parent="$1" '$2 == parent && $1 ~ /^[1-9][0-9]*$/ {print $1}'); do
+        kill "-$sig" "$child" 2>/dev/null || :
+    done
+}
+
+stop_xhigh_timeout() {
+    [ -n "${1:-}" ] || return 0
+    kill_daemon_children "$1" TERM
+    ticks=15
+    while [ "$ticks" -gt 0 ] && kill -0 "$1" 2>/dev/null; do
+        sleep 0.1
+        ticks=$((ticks - 1))
+    done
+    if kill -0 "$1" 2>/dev/null; then
+        kill_daemon_children "$1" KILL
+        kill -KILL "$1" 2>/dev/null || :
+    fi
+    wait "$1" 2>/dev/null || :
 }
 
 cleanup() {
     trap - INT TERM EXIT
-    pkill -P "$$" 2>/dev/null || :
+    kill_daemon_children "$$"
     remove_owned_pid "$PID_FILE" "$$"
     log_msg "守护进程停止 (PID=$$)"
 }
@@ -466,8 +527,9 @@ run_daemon() {
     WAKEUP_UID=$(get_wakeup_uid)
     log_msg "守护进程已启动 (PID=$$, WAKEUP_UID=${WAKEUP_UID:-unknown})"
     while true; do
+        [ -n "$WAKEUP_UID" ] || WAKEUP_UID=$(get_wakeup_uid)
         load_debounce
-        LAST_WAKE_MARKER=0
+        LAST_WAKE_MARKER=0 POWER_PASSTHROUGH_UNTIL=0
         LOGCAT_SINCE=$(date '+%m-%d %H:%M:%S.%N')
         LOGCAT_FLOOR=${LOGCAT_SINCE%.*}
         millis=${LOGCAT_SINCE##*.}
@@ -490,22 +552,24 @@ stop_sessions() {
 }
 
 stop_daemon() {
+    with_dispatch_lock stop_daemon_and_sessions
+}
+
+stop_daemon_and_sessions() {
     is_running && was_running=1 || was_running=0
     if [ "$was_running" = 1 ]; then
+        kill_daemon_children "$daemon_pid"
         kill "$daemon_pid" 2>/dev/null || :
-        # mksh 阻塞在前台管道时需同步结束子 logcat 破开管道，才能立即执行 cleanup 退出
-        pkill -P "$daemon_pid" 2>/dev/null || :
-        stop_process is_script_process "$daemon_pid" _daemon 20 || return 1
-        pkill -P "$daemon_pid" 2>/dev/null || :
+        stop_process is_script_process "$daemon_pid" _daemon 20 term_sent || return 1
     fi
     remove_owned_pid "$PID_FILE" "$daemon_pid"
-    with_dispatch_lock stop_sessions || return 1
+    stop_sessions || return 1
     if [ "$was_running" = 1 ]; then echo "STOPPED (pid=$daemon_pid)"; else echo NOT_RUNNING; fi
 }
 
 start_daemon() {
     stop_daemon >/dev/null || return 1
-    nohup sh "$SCRIPT_PATH" _daemon </dev/null >/dev/null 2>&1 9>&- &
+    nohup sh "$SCRIPT_PATH" _daemon </dev/null >/dev/null 2>&1 8>&- 9>&- &
     started_daemon=$!
     for attempt in 1 2 3 4 5 6 7 8 9 10; do
         if is_running && [ "$daemon_pid" = "$started_daemon" ]; then
@@ -527,10 +591,12 @@ show_status() {
     echo "ROUTES voice_unlocked=$VOICE_UNLOCKED_TARGET voice_locked=$VOICE_LOCKED_TARGET power_unlocked=$POWER_UNLOCKED_TARGET power_locked=$POWER_LOCKED_TARGET"
     echo "VOICE_XHIGH_MODE=$VOICE_XHIGH_MODE"
     if vdisplay_is_running; then
-        case "$vstate" in STOPPING) vstate=STARTING ;; esac
         echo "VDISPLAY=$vstate pid=$vpid display=${vdisplay:--}"
     else echo VDISPLAY=IDLE
     fi
+    [ -z "$vreason" ] || echo "VDISPLAY_REASON=$vreason"
+    role=$(timeout -k 0.1 1.5 cmd role get-role-holders "$ASSISTANT_ROLE" 2>/dev/null | awk 'NR == 1 { sub(/\r$/, ""); print }') || role=
+    printf 'ASSISTANT_ROLE=%s\n' "$role"
     echo "WAKEUP_UID=$(get_wakeup_uid)"
     echo "--- RECENT LOG ---"
     tail -n 12 "$LOG_FILE" 2>/dev/null || echo "(no logs yet)"
@@ -558,7 +624,7 @@ configure() {
             return ;;
         set-voice|set-mode)
             VOICE_UNLOCKED_TARGET=$(normalize_target "${2:-}" chatgpt_session)
-            VOICE_LOCKED_TARGET=$VOICE_UNLOCKED_TARGET
+            VOICE_LOCKED_TARGET=$(locked_target "$VOICE_UNLOCKED_TARGET")
             if [ "$1" = set-mode ]; then HANDOFF_DELAY=${3:-$HANDOFF_DELAY}; fi ;;
         set-power-target)
             POWER_UNLOCKED_TARGET=$(normalize_target "${2:-}" gemini_session)
@@ -590,13 +656,14 @@ manual_test() {
 # CLI
 if [ "${1:-}" = _await-role ]; then wait_for_assistant_role "$2"; exit $?; fi
 mkdir -p "$STATE_DIR" || exit 1
+if [ -z "${TMPDIR:-}" ] || [ ! -d "$TMPDIR" ] || [ ! -w "$TMPDIR" ]; then export TMPDIR="$STATE_DIR"; fi
 load_conf
 case "${1:-status}" in
     _daemon) run_daemon ;;
     _xhigh) run_xhigh_worker "$2" ;;
     start|restart) { flock -x 9 && start_daemon; } 9>>"$STATE_DIR/lifecycle.lock" ;;
     stop) { flock -x 9 && stop_daemon; } 9>>"$STATE_DIR/lifecycle.lock" ;;
-    stop-vdisplay) with_dispatch_lock stop_vdisplay && echo VDISPLAY_STOPPED ;;
+    stop-vdisplay) with_dispatch_lock stop_vdisplay && echo "$vdisplay_stop_result" ;;
     status) show_status ;;
     test) manual_test "${2:-voice}" "${3:-}" ;;
     test-xhigh) manual_test chatgpt_voice ;;

@@ -13,6 +13,15 @@
 const LG_SCRIPT = "/data/local/tmp/breeno2chatgpt.sh";
 const BG_CACHE_PATH = new java.io.File(context.getFilesDir(), "breeno2chatgpt-wallpaper.jpg").getAbsolutePath();
 const REQ_PICK_BG = 10421;
+let isDestroyed = false;
+
+function runUi(action) {
+    if (!isDestroyed) ui.run(() => { if (!isDestroyed) action(); });
+}
+
+function postUi(action, delay) {
+    if (!isDestroyed) ui.post(() => { if (!isDestroyed) action(); }, delay);
+}
 
 const LGColor = android.graphics.Color;
 const LGView = android.view.View;
@@ -713,17 +722,21 @@ try {
 } catch (e) {}
 
 function invalidateAllOptical() {
+    if (isDestroyed) return;
     for (let i = 0; i < liveOpticalDrawables.length; i++) {
-        liveOpticalDrawables[i].invalidateSelf();
+        const d = liveOpticalDrawables[i];
+        if (d && d.getCallback && d.getCallback() != null) d.invalidateSelf();
     }
 }
 
 // ---------- 自定义壁纸加载 + 折射纹理生成 ----------
-let wallpaperRequestId = 0;
+const wallpaperRequests = new java.util.concurrent.atomic.AtomicInteger(0);
+const wallpaperCacheLock = new java.util.concurrent.locks.ReentrantLock();
+let wallpaperCacheRequest = 0;
 let wallpaperDecodeId = 0;
 
 function renderWallpaper(bmp, decodeId) {
-    if (decodeId !== wallpaperDecodeId) return;
+    if (isDestroyed || decodeId !== wallpaperDecodeId) return;
     sharedBgShader = null;
     ui.bg_image.setVisibility(bmp ? LGView.VISIBLE : LGView.GONE);
     ui.bg_scrim.setVisibility(bmp ? LGView.VISIBLE : LGView.GONE);
@@ -738,7 +751,7 @@ function renderWallpaper(bmp, decodeId) {
     sharedBgShader = buildRefractBgShader(bmp, sharedBgW, sharedBgH);
     applyBgBlurAndScrim();
     ui.root_frame.post(function () {
-        if (decodeId !== wallpaperDecodeId) return;
+        if (isDestroyed || decodeId !== wallpaperDecodeId) return;
         const rw = ui.bg_image.getWidth();
         const rh = ui.bg_image.getHeight();
         if (rw > 0 && rh > 0 && (rw !== sharedBgW || rh !== sharedBgH)) {
@@ -766,9 +779,9 @@ function applyBackgroundImage() {
             const maxDim = Math.max(opts.outWidth, opts.outHeight);
             opts.inJustDecodeBounds = false;
             opts.inSampleSize = maxDim > 2600 ? Math.ceil(maxDim / 2000) : 1;
-            bmp = LGBitmapFactory.decodeFile(path, opts);
+            bmp = fixExifOrientation(LGBitmapFactory.decodeFile(path, opts), () => new java.io.FileInputStream(path));
         } catch (e) {}
-        ui.run(() => renderWallpaper(bmp, decodeId));
+        runUi(() => renderWallpaper(bmp, decodeId));
     });
 }
 
@@ -794,11 +807,39 @@ function decodePickedImage(resolver, uri, opts) {
     }
 }
 
+function fixExifOrientation(bmp, openStream) {
+    if (!bmp) return bmp;
+    try {
+        const Exif = android.media.ExifInterface;
+        const stream = openStream();
+        let orientation;
+        try {
+            orientation = new Exif(stream).getAttributeInt(Exif.TAG_ORIENTATION, Exif.ORIENTATION_NORMAL);
+        } finally {
+            stream.close();
+        }
+        const matrix = new LGMatrix();
+        switch (orientation) {
+            case Exif.ORIENTATION_FLIP_HORIZONTAL: matrix.setScale(-1, 1); break;
+            case Exif.ORIENTATION_ROTATE_180: matrix.setRotate(180); break;
+            case Exif.ORIENTATION_FLIP_VERTICAL: matrix.setScale(1, -1); break;
+            case Exif.ORIENTATION_TRANSPOSE: matrix.setRotate(90); matrix.postScale(-1, 1); break;
+            case Exif.ORIENTATION_ROTATE_90: matrix.setRotate(90); break;
+            case Exif.ORIENTATION_TRANSVERSE: matrix.setRotate(-90); matrix.postScale(-1, 1); break;
+            case Exif.ORIENTATION_ROTATE_270: matrix.setRotate(-90); break;
+            default: return bmp;
+        }
+        return LGBitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), matrix, true);
+    } catch (e) {
+        return bmp;
+    }
+}
+
 ui.emitter.on("activity_result", function (reqCode, resCode, data) {
-    if (reqCode !== REQ_PICK_BG) return;
+    if (isDestroyed || reqCode !== REQ_PICK_BG) return;
     if (resCode !== android.app.Activity.RESULT_OK || !data || !data.getData()) return;
     const uri = data.getData();
-    const requestId = ++wallpaperRequestId;
+    const requestId = wallpaperRequests.incrementAndGet();
     const decodeId = ++wallpaperDecodeId;
     threads.start(function () {
         try {
@@ -809,28 +850,28 @@ ui.emitter.on("activity_result", function (reqCode, resCode, data) {
             const maxDim = Math.max(opts.outWidth, opts.outHeight);
             opts.inJustDecodeBounds = false;
             opts.inSampleSize = maxDim > 2600 ? Math.ceil(maxDim / 2000) : 1;
-            const bmp = decodePickedImage(resolver, uri, opts);
+            const bmp = fixExifOrientation(decodePickedImage(resolver, uri, opts), () => resolver.openInputStream(uri));
             if (!bmp) throw new Error("图片读取失败，请换一张重试");
-            const output = new java.io.ByteArrayOutputStream();
-            let imageBytes;
+            wallpaperCacheLock.lock();
             try {
-                if (!bmp.compress(LGBitmap.CompressFormat.JPEG, 92, output)) throw new Error("图片编码失败");
-                imageBytes = output.toByteArray();
-            } finally {
-                output.close();
-            }
-            ui.run(function () {
-                if (requestId !== wallpaperRequestId) return;
+                if (isDestroyed || requestId !== wallpaperRequests.get()) return;
                 const cache = new android.util.AtomicFile(new java.io.File(BG_CACHE_PATH));
                 const stream = cache.startWrite();
                 let committed = false;
                 try {
-                    stream.write(imageBytes);
+                    if (!bmp.compress(LGBitmap.CompressFormat.JPEG, 92, stream)) throw new Error("图片编码失败");
+                    if (isDestroyed || requestId !== wallpaperRequests.get()) return;
                     cache.finishWrite(stream);
                     committed = true;
+                    wallpaperCacheRequest = requestId;
                 } finally {
                     if (!committed) cache.failWrite(stream);
                 }
+            } finally {
+                wallpaperCacheLock.unlock();
+            }
+            runUi(function () {
+                if (requestId !== wallpaperRequests.get()) return;
                 customBgPath = BG_CACHE_PATH;
                 lgStore.put("bgPath", customBgPath);
                 renderWallpaper(bmp, decodeId);
@@ -839,7 +880,7 @@ ui.emitter.on("activity_result", function (reqCode, resCode, data) {
                 toast("已应用自定义折射壁纸");
             });
         } catch (e) {
-            ui.run(() => { if (requestId === wallpaperRequestId) toast("设置壁纸失败：" + e); });
+            runUi(() => { if (requestId === wallpaperRequests.get()) toast("设置壁纸失败：" + e); });
         }
     });
 });
@@ -869,6 +910,7 @@ function showBackgroundMenu() {
         "恢复默认纯净单色背景"
     ];
     dialogs.select("自定义液态玻璃背景", items).then(idx => {
+        if (isDestroyed) return;
         if (idx === 0) {
             openGalleryPicker();
         } else if (idx === 1) {
@@ -877,9 +919,21 @@ function showBackgroundMenu() {
             invalidateAllOptical();
             toast("玻璃柔焦已切换：" + blurNames[glassBlurLevel]);
         } else if (idx === 2) {
-            ++wallpaperRequestId;
+            const requestId = wallpaperRequests.incrementAndGet();
             customBgPath = "";
             lgStore.put("bgPath", "");
+            threads.start(function () {
+                wallpaperCacheLock.lock();
+                try {
+                    if (wallpaperCacheRequest <= requestId) {
+                        new android.util.AtomicFile(new java.io.File(BG_CACHE_PATH)).delete();
+                    }
+                } catch (e) {
+                    runUi(() => { if (requestId === wallpaperRequests.get()) toast("清理旧壁纸缓存失败：" + e); });
+                } finally {
+                    wallpaperCacheLock.unlock();
+                }
+            });
             applyBackgroundImage();
             applyTextTheme();
             renderUi();
@@ -890,7 +944,7 @@ function showBackgroundMenu() {
 
 // ---------- 光学焦散微呼吸时钟 ----------
 function startOpticalClock() {
-    if (!HAS_AGSL) return;
+    if (isDestroyed || !HAS_AGSL) return;
     stopOpticalClock();
     try {
         lgAnimator = LGValueAnimator.ofFloat(0.0, 628.3185);
@@ -922,8 +976,13 @@ function stopOpticalClock() {
 
 ui.emitter.on("pause", stopOpticalClock);
 ui.emitter.on("resume", startOpticalClock);
-ui.emitter.on("destroy", stopOpticalClock);
-events.on("exit", stopOpticalClock);
+function onDestroyed() {
+    isDestroyed = true;
+    wallpaperRequests.incrementAndGet();
+    stopOpticalClock();
+}
+ui.emitter.on("destroy", onDestroyed);
+events.on("exit", onDestroyed);
 
 // 彻底接管 AutoJs6 父容器 fitsSystemWindows，让壁纸与单色背景真正铺满到 y=0 最顶端（零白条/零黑条）
 function setupEdgeToEdge() {
@@ -1014,11 +1073,11 @@ function applySystemBarIcons(dark) {
     } catch (e) {}
 }
 
-ui.post(function () {
+postUi(function () {
     setupEdgeToEdge();
     applySystemBarIcons(isDarkTheme);
 }, 50);
-ui.post(function () {
+postUi(function () {
     clearDecorStatusBarOverlay();
     applySystemBarIcons(isDarkTheme);
 }, 300);
@@ -1028,7 +1087,7 @@ function applyTextTheme() {
     const hasBg = getHasBg();
 
     applySystemBarIcons(dark);
-    ui.post(function () { applySystemBarIcons(isDarkTheme); }, 60);
+    postUi(function () { applySystemBarIcons(isDarkTheme); }, 60);
 
     const tPrimary = LGColor.parseColor(dark ? "#F8FAFC" : "#0F172A");
     const tSecond = LGColor.parseColor(dark ? (hasBg ? "#E2E8F0" : "#CBD5E1") : "#334155");
@@ -1098,6 +1157,8 @@ let state = {
     xhighMode: "app_xhigh",
     vdisplayActive: false,
     vdisplayStarting: false,
+    vdisplayStopping: false,
+    vdisplayReason: "",
     wakeupUid: "",
     role: "",
     logs: "",
@@ -1108,6 +1169,8 @@ let voiceScene = "unlocked";
 let powerScene = "unlocked";
 let isSyncingUi = false;
 let isBusy = false;
+let pendingDelay = null;
+let trackingDelay = false;
 
 function runShizuku(cmd) {
     try {
@@ -1188,14 +1251,12 @@ function getEntrySceneTarget(entry, scene) {
     return scene === "locked" ? state.powerLocked : state.powerUnlocked;
 }
 
-function voiceRouteTarget(entry, scene) {
-    const target = getEntrySceneTarget(entry, scene);
-    if (target === "chatgpt_voice" || target === "chatgpt_vscreen") return target;
+function voiceRouteTarget(scene) {
     return scene === "locked" ? "chatgpt_vscreen" : "chatgpt_voice";
 }
 
 function voiceRouteTile(entry, scene, xhighSubtitle) {
-    const target = voiceRouteTarget(entry, scene);
+    const target = voiceRouteTarget(scene);
     const prefix = entry === "voice" ? "v" : "p";
     ui[prefix + "_chatgpt_voice_t"].setText(fullLabel(target));
     ui[prefix + "_chatgpt_voice_s"].setText(target === "chatgpt_vscreen" ? "免解锁纯语音 · 再触发挂断" : xhighSubtitle);
@@ -1210,8 +1271,10 @@ function renderUi() {
         const xhighSub = curXhigh.subtitle;
         ui.xhigh_note.setText(curXhigh.note);
         const canHangup = state.shizukuOk && (state.vdisplayActive || state.vdisplayStarting);
-        ui.btn_restart.setBackground(canHangup ? hangupGlass : restartGlass);
-        ui.btn_restart_t.setText(canHangup ? (state.vdisplayActive ? "挂断语音" : "取消启动") : "重启");
+        const hangingUp = state.shizukuOk && state.vdisplayStopping;
+        ui.btn_restart.setEnabled(!hangingUp);
+        ui.btn_restart.setBackground(canHangup || hangingUp ? hangupGlass : restartGlass);
+        ui.btn_restart_t.setText(hangingUp ? "正在挂断..." : (canHangup ? (state.vdisplayActive ? "挂断语音" : "取消启动") : "重启"));
         ui.btn_restart_t.setTextColor(LGColor.parseColor(canHangup && dark ? "#FFFFFF"
             : (dark ? "#F8FAFC" : "#0F172A")));
 
@@ -1256,11 +1319,11 @@ function renderUi() {
             ui.status_meta.setText("PID " + state.pid);
             ui.btn_toggle.setBackground(toggleGlassIdle);
             ui.btn_toggle_t.setTextColor(LGColor.parseColor(dark ? "#F8FAFC" : "#0F172A"));
-            ui.btn_toggle_t.setText("停止转发 · 恢复原厂小布");
+            ui.btn_toggle_t.setText("停止助理转发");
         } else {
             setDotColor(ui.status_dot, "#94A3B8");
             ui.status_label.setText("已停止");
-            ui.status_meta.setText("原厂小布");
+            ui.status_meta.setText("转发已关闭");
             ui.btn_toggle.setBackground(toggleGlassActive);
             ui.btn_toggle_t.setTextColor(LGColor.parseColor(dark ? "#FFFFFF" : "#0B1324"));
             ui.btn_toggle_t.setText("启动四场景助理转发");
@@ -1282,9 +1345,14 @@ function renderUi() {
         const roleName = state.role.indexOf("chatgpt") >= 0
             ? "ChatGPT"
             : (state.role.indexOf("googlequicksearchbox") >= 0 ? "Google / Gemini" : (state.role || "未读取"));
-        ui.status_subline.setText(state.vdisplayActive
-            ? "虚拟屏语音通话中，可再次触发或点挂断"
-            : (state.vdisplayStarting ? "虚拟屏正在启动或收尾" : "默认助理：" + roleName));
+        let statusDetail = "默认助理：" + roleName;
+        if (state.vdisplayActive) statusDetail = "虚拟屏语音通话中，可再次触发或点挂断";
+        else if (state.vdisplayStarting) statusDetail = "虚拟屏正在启动";
+        else if (state.vdisplayStopping) statusDetail = "正在结束虚拟屏语音";
+        if (state.vdisplayReason === "HANGUP_UNCONFIRMED") statusDetail = "未确认虚拟屏语音已挂断";
+        else if (state.vdisplayActive && state.vdisplayReason === "EFFORT_XHIGH_UNCONFIRMED") statusDetail += " · 极高档位未确认";
+        else if (state.vdisplayReason === "HANDOFF_TO_MAIN_DISPLAY") statusDetail = "语音已转到主屏 · " + statusDetail;
+        ui.status_subline.setText(statusDetail);
 
         paintSceneTab("v_scene_unlocked", voiceScene === "unlocked", state.voiceUnlocked);
         paintSceneTab("v_scene_locked", voiceScene === "locked", state.voiceLocked);
@@ -1303,8 +1371,10 @@ function renderUi() {
         paintTile("p_chatgpt_voice", activePowerTarget === powerTile);
         paintTile("p_off", activePowerTarget === "off");
 
-        ui.delay_val_text.setText(state.delay + "s");
-        ui.sb_delay.setProgress(delayToProgress(state.delay));
+        if (!trackingDelay && pendingDelay === null) {
+            ui.delay_val_text.setText(state.delay + "s");
+            ui.sb_delay.setProgress(delayToProgress(state.delay));
+        }
         ui.log_view.setText(state.logs && state.logs.trim() ? state.logs.trim() : "暂无记录");
     } finally {
         isSyncingUi = false;
@@ -1325,7 +1395,7 @@ function readStatus(out) {
     const fallbackVoice = readTarget(fields, "voice") || "chatgpt_voice";
     const fallbackPower = readTarget(fields, "power") || "chatgpt_voice";
     const voiceMode = headerPart.match(/^VOICE_XHIGH_MODE=(app_xhigh|voice_xhigh|off)[ \t]*\r?$/m);
-    const vdisplay = headerPart.match(/^VDISPLAY=(ACTIVE|STARTING|IDLE)(?:[ \t]+[^\r\n]*)?\r?$/m);
+    const vdisplay = headerPart.match(/^VDISPLAY=(ACTIVE|STARTING|STOPPING|IDLE)(?:[ \t]+[^\r\n]*)?\r?$/m);
     state.running = status[1] === "RUNNING";
     state.pid = (fields.match(/(?:^| )pid=(\d+)/) || [])[1] || "";
     state.voiceUnlocked = readTarget(routes, "voice_unlocked") || fallbackVoice;
@@ -1336,6 +1406,8 @@ function readStatus(out) {
     state.xhighMode = voiceMode ? voiceMode[1] : "app_xhigh";
     state.vdisplayActive = !!vdisplay && vdisplay[1] === "ACTIVE";
     state.vdisplayStarting = !!vdisplay && vdisplay[1] === "STARTING";
+    state.vdisplayStopping = !!vdisplay && vdisplay[1] === "STOPPING";
+    state.vdisplayReason = (headerPart.match(/^VDISPLAY_REASON=([^\r\n]*)\r?$/m) || [])[1] || "";
     state.wakeupUid = (headerPart.match(/^WAKEUP_UID=(\d+)\r?$/m) || [])[1] || "";
     state.role = (headerPart.match(/^ASSISTANT_ROLE=([^\r\n]*)$/m) || [])[1] || "";
     state.logs = separator ? out.slice(separator.index + separator[0].length).trim() : "";
@@ -1343,38 +1415,62 @@ function readStatus(out) {
 }
 
 function fetchStatusAsync(hintToast) {
-    if (isBusy) return;
-    isBusy = true;
-    threads.start(function () {
-        const cmd = "role=$(cmd role get-role-holders android.app.role.ASSISTANT 2>/dev/null); printf 'ASSISTANT_ROLE=%s\\n' \"$role\"; sh " + LG_SCRIPT + " status";
-        const r = runShizuku(cmd);
-        ui.run(function () {
-            isBusy = false;
-            state.shizukuOk = r.ok && readStatus(r.out);
-            state.errorMsg = state.shizukuOk ? "" : (r.out || "未找到脚本 " + LG_SCRIPT);
-            renderUi();
-            if (hintToast && state.shizukuOk) toast(hintToast);
-        });
-    });
+    if (!isBusy && !isDestroyed) runActionAsync(null, hintToast, null);
 }
 
 function runActionAsync(shellCmd, okToast, expectedOutput) {
+    if (isDestroyed) return false;
     if (isBusy) {
         toast("请稍候...");
-        return;
+        return false;
     }
     isBusy = true;
-    threads.start(function () {
-        const r = runShizuku(shellCmd);
-        const success = r.ok && expectedOutput.test(r.out);
-        ui.run(function () {
-            isBusy = false;
-            if (!success) toast("执行失败：" + (r.out || "未收到预期回执"));
-            fetchStatusAsync(success ? okToast : null);
+    let started = false;
+    try {
+        threads.start(function () {
+            let scheduled = false;
+            try {
+                const action = shellCmd ? runShizuku(shellCmd) : null;
+                const status = runShizuku("sh " + LG_SCRIPT + " status");
+                if (!isDestroyed) {
+                    scheduled = true;
+                    runUi(function () {
+                        try {
+                            const success = !action || (action.ok && expectedOutput.test(action.out));
+                            state.shizukuOk = status.ok && readStatus(status.out);
+                            state.errorMsg = state.shizukuOk ? "" : (status.out || "未找到脚本 " + LG_SCRIPT);
+                            renderUi();
+                            if (!success) toast("执行失败：" + (action.out || "未收到预期回执"));
+                            else if (okToast && (action || state.shizukuOk)) toast(okToast);
+                        } finally {
+                            isBusy = false;
+                            flushPendingDelay();
+                        }
+                    });
+                }
+            } finally {
+                if (!scheduled) {
+                    isBusy = false;
+                    postUi(flushPendingDelay, 0);
+                }
+            }
         });
-    });
+        started = true;
+    } catch (e) {
+        if (!isDestroyed) toast("无法启动后台操作：" + e);
+    } finally {
+        if (!started) isBusy = false;
+    }
+    return started;
 }
 
+function flushPendingDelay() {
+    if (isBusy || isDestroyed || pendingDelay === null) return;
+    const d = pendingDelay;
+    pendingDelay = null;
+    runActionAsync("sh " + LG_SCRIPT + " set-delay " + d, "延迟 " + d + "s",
+        new RegExp("^CONFIG_SAVED: [^\\r\\n]* delay=" + d.replace(".", "\\.") + "\\r?$", "m"));
+}
 // ---------- 事件绑定 ----------
 ui.btn_bg.click(() => showBackgroundMenu());
 
@@ -1400,8 +1496,14 @@ ui.btn_toggle.click(() => {
 });
 
 ui.btn_restart.click(() => {
+    if (isBusy || state.vdisplayStopping) return;
     if (state.shizukuOk && (state.vdisplayActive || state.vdisplayStarting)) {
-        runActionAsync("sh " + LG_SCRIPT + " stop-vdisplay", "虚拟屏已结束", /^VDISPLAY_STOPPED\r?$/m);
+        state.vdisplayStopping = true;
+        renderUi();
+        if (!runActionAsync("sh " + LG_SCRIPT + " stop-vdisplay", "虚拟屏已结束", /^VDISPLAY_(?:STOPPED|IDLE)\r?$/m)) {
+            state.vdisplayStopping = false;
+            renderUi();
+        }
     } else {
         runActionAsync("sh " + LG_SCRIPT + " restart", "已重启", /^STARTED \(pid=\d+, [^\r\n]+\)\r?$/m);
     }
@@ -1433,7 +1535,11 @@ function testRoute(entry, scene, label) {
     }
     runActionAsync("sh " + LG_SCRIPT + " test " + entry + " " + scene,
         "已触发" + label + "测试 · " + fullLabel(target),
-        new RegExp("^TEST_DONE \\(target=" + target + " mode=(app_xhigh|voice_xhigh|off)\\)\\r?$", "m"));
+        testReceipt(target));
+}
+
+function testReceipt(target) {
+    return new RegExp("^TEST_DONE \\(target=" + target + "(?: mode=(?:app_xhigh|voice_xhigh|off))?\\)\\r?$", "m");
 }
 
 ui.btn_test_voice.click(() => testRoute("voice", voiceScene, "语音"));
@@ -1441,12 +1547,12 @@ ui.btn_test_power.click(() => testRoute("power", powerScene, "电源键"));
 
 ui.v_chatgpt_session.click(() => setRouteTarget("voice", voiceScene, "chatgpt_session"));
 ui.v_gemini_session.click(() => setRouteTarget("voice", voiceScene, "gemini_session"));
-ui.v_chatgpt_voice.click(() => setRouteTarget("voice", voiceScene, voiceRouteTarget("voice", voiceScene)));
+ui.v_chatgpt_voice.click(() => setRouteTarget("voice", voiceScene, voiceRouteTarget(voiceScene)));
 ui.v_off.click(() => setRouteTarget("voice", voiceScene, "off"));
 
 ui.p_chatgpt_session.click(() => setRouteTarget("power", powerScene, "chatgpt_session"));
 ui.p_gemini_session.click(() => setRouteTarget("power", powerScene, "gemini_session"));
-ui.p_chatgpt_voice.click(() => setRouteTarget("power", powerScene, voiceRouteTarget("power", powerScene)));
+ui.p_chatgpt_voice.click(() => setRouteTarget("power", powerScene, voiceRouteTarget(powerScene)));
 ui.p_off.click(() => setRouteTarget("power", powerScene, "off"));
 
 Object.keys(xhighOptions).forEach(mode => {
@@ -1462,12 +1568,12 @@ ui.sb_delay.setOnSeekBarChangeListener({
         if (!fromUser) return;
         ui.delay_val_text.setText(progressToDelay(progress) + "s");
     },
-    onStartTrackingTouch: function () {},
+    onStartTrackingTouch: function () { trackingDelay = true; },
     onStopTrackingTouch: function (seekbar) {
-        if (isSyncingUi) return;
-        const d = progressToDelay(seekbar.getProgress());
-        runActionAsync("sh " + LG_SCRIPT + " set-delay " + d, "延迟 " + d + "s",
-            new RegExp("^CONFIG_SAVED: [^\\r\\n]* delay=" + d.replace(".", "\\.") + "\\r?$", "m"));
+        trackingDelay = false;
+        if (isSyncingUi || isDestroyed) return;
+        pendingDelay = progressToDelay(seekbar.getProgress());
+        flushPendingDelay();
     }
 });
 

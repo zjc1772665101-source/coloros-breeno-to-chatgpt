@@ -21,26 +21,30 @@ if [ -z "$serial" ]; then
 fi
 printf '%s\n' "$ready" | grep -Fxq -- "$serial" || { echo "ANDROID_SERIAL 指定的设备未授权或未连接。" >&2; exit 1; }
 
-tmp_sh=$(mktemp)
-trap 'rm -f -- "$tmp_sh"' EXIT
-tr -d '\r' < "$root_dir/breeno2chatgpt.sh" > "$tmp_sh"
-# 更新前由旧版本结束自己的守护和虚拟屏。
-"$adb_bin" -s "$serial" shell 'if [ -f /data/local/tmp/breeno2chatgpt.sh ]; then sh /data/local/tmp/breeno2chatgpt.sh stop; fi'
-"$adb_bin" -s "$serial" push "$tmp_sh" /data/local/tmp/breeno2chatgpt.sh
-"$adb_bin" -s "$serial" push "$dex" /data/local/tmp/vdisplay.dex
-"$adb_bin" -s "$serial" shell 'mkdir -p /sdcard/脚本 /sdcard/Download'
-"$adb_bin" -s "$serial" push "$controller" "/sdcard/脚本/ChatGPT语音唤醒控制器.js"
-"$adb_bin" -s "$serial" push "$controller" "/sdcard/Download/ChatGPT语音唤醒控制器.js"
+host_path() {
+    if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s\n' "$1"; fi
+}
 
-"$adb_bin" -s "$serial" shell '
-chmod 755 /data/local/tmp/breeno2chatgpt.sh &&
-chmod 644 /data/local/tmp/vdisplay.dex &&
-test -s /data/local/tmp/vdisplay.dex &&
-sh -n /data/local/tmp/breeno2chatgpt.sh &&
-echo SYNTAX=OK &&
-sh /data/local/tmp/breeno2chatgpt.sh restart &&
-status=$(sh /data/local/tmp/breeno2chatgpt.sh status) &&
-printf "%s\n" "$status" &&
-printf "%s\n" "$status" | grep -q "^STATUS=RUNNING "
-'
+tmp_sh=$(mktemp)
+stage=
+cleanup_stage() {
+    rm -f -- "$tmp_sh"
+    if [ -n "$stage" ]; then
+        "$adb_bin" -s "$serial" shell "rm -rf '$stage'" >/dev/null 2>&1 || :
+    fi
+}
+trap cleanup_stage EXIT
+tr -d '\r' < "$root_dir/breeno2chatgpt.sh" > "$tmp_sh"
+stage_prefix=/data/local/tmp/breeno2chatgpt.state/install.
+stage=$("$adb_bin" -s "$serial" shell 'umask 077; mkdir -p /data/local/tmp/breeno2chatgpt.state && mktemp -d /data/local/tmp/breeno2chatgpt.state/install.XXXXXXXX' | tr -d '\r')
+case "$stage" in "$stage_prefix"*) suffix=${stage#"$stage_prefix"} ;; *) suffix= ;; esac
+case "$suffix" in ''|*[!a-zA-Z0-9]*) stage=; echo "未取得有效的设备暂存路径。" >&2; exit 1 ;; esac
+"$adb_bin" -s "$serial" push "$(host_path "$tmp_sh")" "$stage/breeno2chatgpt.sh.new"
+"$adb_bin" -s "$serial" push "$(host_path "$dex")" "$stage/vdisplay.dex.new"
+tr -d '\r' < "$root_dir/scripts/install-remote.sh" | "$adb_bin" -s "$serial" shell sh -s -- /data/local/tmp "$stage"
+stage=
+"$adb_bin" -s "$serial" shell 'mkdir -p /sdcard/脚本 /sdcard/Download'
+"$adb_bin" -s "$serial" push "$(host_path "$controller")" "/sdcard/脚本/ChatGPT语音唤醒控制器.js"
+"$adb_bin" -s "$serial" push "$(host_path "$controller")" "/sdcard/Download/ChatGPT语音唤醒控制器.js"
+
 echo "部署完成。请在 AutoJs6 中导入控制器，并按需创建桌面快捷方式。"

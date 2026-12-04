@@ -8,12 +8,12 @@
 
 ## 核心特性
 
-- **真正免 Root**：仅使用标准 ADB / Shizuku（`shell uid 2000`），不修改任何系统分区，随时一键停止、100% 还原原厂小布。
+- **真正免 Root**。仅使用标准 ADB / Shizuku（`shell uid 2000`），随时停止事件转发。数字助理角色和音频 AppOp 的恢复见「完全卸载与还原」。
 - **息屏锁屏直接开麦（无需解锁）**：绕开普通 Activity 无法穿透锁屏的限制，直接触发 Android 系统原生 `VoiceInteractionSession` 锁屏浮层。
-- **零额外麦克风耗电**：不申请 `RECORD_AUDIO`，平时由手机原厂低功耗 DSP 听唤醒词；后台阻塞读取 `logcat`，按发送者 UID 和五类唤醒规则匹配。断流重连只读取新日志，沿用上次交接完成后的防抖时间。
+- **零额外麦克风耗电**。平时由手机原厂低功耗 DSP 听唤醒词。后台读取 `logcat` 的 4 个 tag，按发送者 UID 和 5 类规则归因。语音和电源键分别按单调时钟防抖，重连时沿用各自的防抖时间。
 - **100% 源码透明、零联网**：守护脚本（[breeno2chatgpt.sh](breeno2chatgpt.sh)）和手机端控制面板（[controller/ChatGPT语音唤醒控制器.js](controller/ChatGPT语音唤醒控制器.js)）均在本地运行，脚本本身不发送网络请求。
 - **4 场景独立路由（语音唤醒 / 电源键 × 解锁后 / 锁屏时）**：
-  - 四个场景均可独立绑定 `ChatGPT 浮层` / `Gemini 浮层` / `ChatGPT 全屏（自动 6 极高）` / **`ChatGPT 锁屏极高（免解锁虚拟屏直连 6 极高）`** / `原厂小布`；
+  - CLI 为每个场景提供 5 个目标。界面显示 4 张磁贴，第三张在解锁页签选择「ChatGPT 全屏」，在锁屏页签选择「ChatGPT 锁屏极高」。
   - 锁屏选择 `ChatGPT 锁屏极高` 时，由 100% 开源的本地 `vdisplay.dex`（`uid 2000`）按需创建 `FLAG_ALWAYS_UNLOCKED` 虚拟屏，保持主屏息屏并建立后台语音，自动选择并核对 `6 极高`。通话中可再次触发或在控制器挂断。虚拟屏在通话结束后释放；
   - 不影响「电源键 + 音量上」正常关机/重启，手动点击桌面「小布助手」图标完全不拦截。
 - **手机端一键脱离电脑管理**：首次部署后拔线即可常驻运行；搭配 `Shizuku` + `AutoJs6` 桌面快捷方式，随时一键启停、查看实时状态/日志、切换 ChatGPT/Gemini、调整交接延迟，手机重启后 5 秒即可脱离电脑恢复。
@@ -36,7 +36,7 @@
 ```mermaid
 flowchart LR
     A["语音唤醒或长按电源键"] --> B["logcat 可信 UID 与事件匹配"]
-    B --> C["3 秒防抖，查询主屏锁定状态"]
+    B --> C["分别对语音和电源键防抖 3 秒，查询主屏锁定状态"]
     C --> D{"四场景路由"}
     D -->|原厂小布| E["放行原厂行为"]
     D -->|转发| F["停止小布并等待麦克风释放"]
@@ -81,7 +81,8 @@ coloros-breeno-to-chatgpt/
 │   └── ChatGPT语音唤醒控制器.js             # AutoJs6 + Shizuku 手机端图形控制面板
 ├── scripts/
 │   ├── install.ps1                         # Windows PowerShell 一键部署脚本
-│   └── install.sh                          # macOS / Linux / Git Bash 一键部署脚本
+│   ├── install.sh                          # macOS / Linux / Git Bash 一键部署脚本
+│   └── install-remote.sh                   # 两个安装入口共用的校验和回滚流程
 ├── tests/
 │   └── test-xhigh.sh                       # Shell 配置、路由、日志及生命周期回归测试
 ├── LICENSE                                 # MIT 开源协议
@@ -116,6 +117,8 @@ coloros-breeno-to-chatgpt/
 
 #### 方式 A：一键部署脚本（推荐）
 
+安装脚本先校验设备暂存文件，再备份并替换守护脚本和 DEX。重启或运行状态检查失败时，会尝试恢复上一组文件。
+
 - **Windows（PowerShell）**：
   ```powershell
   git clone https://github.com/zjc1772665101-source/coloros-breeno-to-chatgpt.git
@@ -147,11 +150,12 @@ adb shell "chmod 755 /data/local/tmp/breeno2chatgpt.sh && chmod 644 /data/local/
 看到类似如下输出即表示部署成功，此时**可以拔掉数据线**：
 
 ```text
-STARTED (pid=16076, voice=chatgpt_session, power=gemini_session)
-STATUS=RUNNING pid=16076 voice=chatgpt_session power=gemini_session delay=0.25s
-ROUTES voice_unlocked=chatgpt_session voice_locked=chatgpt_session power_unlocked=gemini_session power_locked=gemini_session
+STARTED (pid=16076, voice=chatgpt_voice, power=chatgpt_voice)
+STATUS=RUNNING pid=16076 voice=chatgpt_voice power=chatgpt_voice delay=0.25s
+ROUTES voice_unlocked=chatgpt_voice voice_locked=chatgpt_session power_unlocked=chatgpt_voice power_locked=chatgpt_session
 VOICE_XHIGH_MODE=app_xhigh
 VDISPLAY=IDLE
+ASSISTANT_ROLE=
 WAKEUP_UID=10075
 ```
 
@@ -162,10 +166,10 @@ WAKEUP_UID=10075
 1. 在手机上打开 **AutoJs6**，首页默认目录（`/sdcard/脚本`）下拉刷新，即可看到 `ChatGPT语音唤醒控制器.js`（同时在 `/sdcard/Download/` 也保留了一份备份）。
 2. 把已核对的脚本导入 AutoJs6 私有项目后再创建桌面快捷方式。`/sdcard/脚本` 和 `/sdcard/Download` 属于共享存储，拥有写权限的应用可替换其中的脚本。
 3. 以后点击桌面图标即可打开 **无框物理液态玻璃控制中心（AGSL GPU Shader）**：
-   - **自定义壁纸与实时光学折射**：点右上角 **「背景」** 可从手机相册选图，支持 **清晰 / 轻柔焦 / 深柔焦** 切换，玻璃卡片实时对背后壁纸进行 Snell 边缘折射、微量色散、体散射与水面焦散渲染（滚动同步跟随）；同时支持 **深色 / 浅色** 纯净单色模式一键切换；
-   - **主状态大卡**：实时显示运行状态、PID 与 4 场景（解锁后 / 锁屏时）路由摘要，支持一键启停与重启。虚拟屏通话时，副按钮用于挂断；
-   - **语音唤醒 & 长按电源键 4 场景独立路由**：每张入口卡片内置 **「解锁后 / 锁屏时」** 液态玻璃分段胶囊，可分别为每个场景绑定 `ChatGPT 浮层` / `Gemini 浮层` / `ChatGPT 全屏` / `ChatGPT 锁屏极高` / `原厂小布`，并按当前选中场景一键「测试」；
-   - **ChatGPT 思考强度（xhigh）**：可选「首轮极高」「秒开再切」或「原样 /voice」，主屏和虚拟屏按下表使用这一设定；
+   - **自定义壁纸与实时光学折射**。点右上角「背景」从相册选图，或切换玻璃卡片的「极清透」「轻磨砂 (推荐)」「奶油柔焦」效果。背景原图保持清晰，也可恢复纯净单色背景。
+   - **主状态卡**显示运行状态、PID 和四场景路由摘要。主按钮在「启动四场景助理转发」与「停止助理转发」之间切换，右侧按钮按虚拟屏状态显示「重启」「取消启动」「挂断语音」或「正在挂断...」。
+   - **语音唤醒和长按电源键**各有「解锁后」与「锁屏时」页签。两页均显示 ChatGPT 浮层、Gemini 浮层和原厂小布磁贴，第三张随场景显示 ChatGPT 全屏或 ChatGPT 锁屏极高。用「测试解锁」或「测试锁屏」触发选定场景。
+   - **ChatGPT 思考强度（xhigh）**可选「首轮极高」「秒开再切」或「默认 /voice」。
    - **体验微调 & 运行日志**：原生滑块调节麦克风交接延迟（`0.10s ~ 0.60s`），一屏查看并复制实时日志。
 
 #### ChatGPT 全屏自动选择 `6 极高（xhigh）`
@@ -176,11 +180,11 @@ WAKEUP_UID=10075
 |---|---|---|
 | **首轮极高**（`app_xhigh`，默认） | 打开 ChatGPT 首页，确认空白新聊天后才点击语音并核对档位。 | 同样从空白新聊天进入，保持主屏锁定。 |
 | **秒开再切**（`voice_xhigh`） | 先打开官方 `/voice`，再用实时控件切档。 | 在虚拟屏打开 `/voice` 再切档。 |
-| **原样 /voice**（`off`） | 直接打开官方 `/voice`，档位由应用决定。 | 仍使用「首轮极高」流程。 |
+| **默认 /voice**（`off`） | 直接打开官方 `/voice`，档位由应用决定。 | 使用「首轮极高」流程。 |
 
 DEX 按需连接 `UiAutomation`，以约 110ms 的节奏观察控件树。引擎确认底部「调整强度」的选中档位后才报告切换成功。遇到 Pro 或档位无法确认时，会尝试恢复安全低档。无法确认新聊天时，「首轮极高」流程会停止。缺少 DEX 或 `app_process64` 时，主屏语音直接打开 `/voice`，虚拟屏目标回退到 ChatGPT 原生浮层。
 
-虚拟屏建连时有 8 秒重复触发保护。状态为 `ACTIVE` 时再次触发会挂断，建连超时后再次触发可取消。也可随时在控制器用「挂断语音」或「取消启动」。`status` 显示 `VDISPLAY=STARTING|ACTIVE|IDLE`，运行时附带 PID 和显示 ID。
+虚拟屏建连时有 8 秒重复触发保护。状态为 `ACTIVE` 时再次触发会挂断，保护期后再次触发可取消建连。控制器也可直接挂断或取消。`status` 显示 `VDISPLAY=STARTING|ACTIVE|STOPPING|IDLE`，运行时附带 PID 和显示 ID，有原因时另输出 `VDISPLAY_REASON`。若系统仍有语音服务或检查未完成，`stop-vdisplay` 会以 `VDISPLAY_STOP_UNCONFIRMED` 退出。
 
 ---
 
@@ -189,19 +193,19 @@ DEX 按需连接 `UiAutomation`，以约 110ms 的节奏观察控件树。引擎
 - **脚本文件永久保留**：`/data/local/tmp/breeno2chatgpt.sh` 与 `/sdcard/脚本/ChatGPT语音唤醒控制器.js` 不会因重启丢失。
 - **后台守护会随重启退出**（免 Root 的正常系统限制），重启手机后只需两步恢复：
   1. 打开 **Shizuku**（通过无线调试启动服务）；
-  2. 点击桌面的 **ChatGPT语音唤醒控制器** 快捷方式 → 点 **“▶ 开启”**。
+  2. 点击桌面的 **ChatGPT语音唤醒控制器** 快捷方式 → 点 **「启动四场景助理转发」**。
 
 ---
 
 ### 第五步：完全卸载与还原
 
-如需彻底移除，只需先在控制器里点 **关闭转发**，或通过 ADB 执行：
+先在控制器里点 **「停止助理转发」**，或通过 ADB 执行：
 
 ```bash
-adb shell "sh /data/local/tmp/breeno2chatgpt.sh stop && rm -rf /data/local/tmp/breeno2chatgpt.state && rm -f /data/local/tmp/breeno2chatgpt.* /data/local/tmp/vdisplay.dex"
+adb shell "sh /data/local/tmp/breeno2chatgpt.sh stop && rm -rf /data/local/tmp/breeno2chatgpt.state && rm -f /data/local/tmp/breeno2chatgpt.* /data/local/tmp/vdisplay.dex /data/local/tmp/vdisplay.dex.bak"
 ```
 
-然后按需删除手机上的 `/sdcard/脚本/ChatGPT语音唤醒控制器.js` 与 `/sdcard/Download/ChatGPT语音唤醒控制器.js`。默认数字助理可在手机设置中切回原厂小布。
+然后按需移除两份控制器脚本。停止转发和卸载均会保留系统当前的默认数字助理及 ChatGPT 的 `PLAY_AUDIO` AppOp 设置。浮层转发切换过的数字助理可在手机设置中手动恢复。虚拟屏会把 ChatGPT 的 `PLAY_AUDIO` 设为 `allow`，若此前使用系统默认值，可运行 `adb shell cmd appops set com.openai.chatgpt PLAY_AUDIO default` 恢复。
 
 ---
 
@@ -209,7 +213,7 @@ adb shell "sh /data/local/tmp/breeno2chatgpt.sh stop && rm -rf /data/local/tmp/b
 
 ```bash
 sh /data/local/tmp/breeno2chatgpt.sh start                       # 启动后台守护
-sh /data/local/tmp/breeno2chatgpt.sh stop                        # 停止守护（恢复原厂小布）
+sh /data/local/tmp/breeno2chatgpt.sh stop                        # 停止守护和事件转发
 sh /data/local/tmp/breeno2chatgpt.sh restart                     # 重启守护
 sh /data/local/tmp/breeno2chatgpt.sh stop-vdisplay               # 挂断或取消虚拟屏通话
 sh /data/local/tmp/breeno2chatgpt.sh status                      # 查看状态、4 场景路由、UID 与最近日志
@@ -225,7 +229,7 @@ sh /data/local/tmp/breeno2chatgpt.sh set-power-target gemini_session  # 兼容�
 sh /data/local/tmp/breeno2chatgpt.sh set-delay 0.25              # 调整麦克风交接延迟（0.05–2.00 秒）
 sh /data/local/tmp/breeno2chatgpt.sh set-xhigh app_xhigh          # 首轮极高（默认）
 sh /data/local/tmp/breeno2chatgpt.sh set-xhigh voice_xhigh        # 秒开再切
-sh /data/local/tmp/breeno2chatgpt.sh set-xhigh off                # 原样 /voice
+sh /data/local/tmp/breeno2chatgpt.sh set-xhigh off                # 默认 /voice
 sh /data/local/tmp/breeno2chatgpt.sh test-xhigh                   # 按当前设置触发全屏语音
 ```
 
@@ -235,7 +239,7 @@ sh /data/local/tmp/breeno2chatgpt.sh test-xhigh                   # 按当前设
 
 ## 本机重编与回归测试
 
-指定 R8/D8 JAR，或使用 `D8_BIN`、Android SDK 的 `build-tools` 及 PATH 中的 `d8`。编译成功后 `build.sh` 才替换 DEX。
+指定 R8/D8 JAR，或使用 `D8_BIN`、`ANDROID_SDK_ROOT` / `ANDROID_HOME` 下的 `build-tools`、PATH 中的 `d8`。编译成功后 `build.sh` 才替换 DEX。
 
 ```bash
 R8_JAR=/path/to/r8.jar sh vdisplay/build.sh
@@ -290,8 +294,8 @@ adb shell "sh /data/local/tmp/breeno2chatgpt.sh status"
 ## 安全与隐私声明
 
 - 本项目全部代码公开透明，**零联网、零统计、零广告、零录音权限**。
-- `logcat` 仅在手机本地实时匹配固定的 5 个系统 tag 关键字，不上传、不持久化任何用户对话内容；本地运行日志仅记录触发时间戳与命中规则名，且超过 300 行自动截断。
-- 所有操作均在用户空间与 `shell (uid 2000)` 权限边界内完成，不触碰系统分区，卸载即完全复原。
+- `logcat` 规则只处理 `ActivityTaskManager`、`ActivityManager`、`PowerManagerService` 和 `KEYLOG_SinglePowerKeyMonitor`。运行日志保留触发规则、路由和诊断结果，超过 300 行自动截断。
+- 所有操作均在 `shell (uid 2000)` 权限边界内完成。恢复系统助理角色和音频 AppOp 的操作见卸载步骤。
 
 ---
 

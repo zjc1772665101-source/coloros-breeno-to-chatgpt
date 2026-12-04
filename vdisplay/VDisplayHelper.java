@@ -13,9 +13,13 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 public class VDisplayHelper {
     private static final int FLAG_PUBLIC = 1;
@@ -34,6 +38,10 @@ public class VDisplayHelper {
     private static final int SOURCE_TOUCHSCREEN = 0x00001002;
     private static final int ACTION_DOWN = 0;
     private static final int ACTION_UP = 1;
+    private static final int ACTION_CANCEL = 3;
+    private static final int TYPE_APPLICATION = 1;
+    private static final long HANGUP_BUDGET_MS = 4400;
+    private static final long EFFORT_RECOVERY_MS = 1200;
     private static final int INJECT_MODE_WAIT_FOR_FINISH = 2;
 
     private static final String CHATGPT_PKG = "com.openai.chatgpt";
@@ -63,6 +71,7 @@ public class VDisplayHelper {
         Box sliderBar;
         Box closeBtn;
         Box endBtn;
+        Object endNode;
         String sliderLabelLevel = "";
         boolean inExistingChat;
 
@@ -92,12 +101,13 @@ public class VDisplayHelper {
         Object handlerThread;
         Object uia;
         Method mGetWindowsOnAllDisplays;
-        Method mGetRootInActiveWindow;
-        Method mWinGetRoot, mWinIsActive, mWinIsFocused;
+        Method mWinGetRoot, mWinIsActive, mWinGetType, mWinGetLayer;
         Method mGetPkg;
         Method mGetDesc;
         Method mGetText;
         Method mIsEnabled;
+        Method mIsVisibleToUser;
+        Method mPerformAction;
         Method mGetChildCount;
         Method mGetChild;
         Method mGetBounds;
@@ -110,7 +120,11 @@ public class VDisplayHelper {
                 UiaSession session = new UiaSession();
                 try {
                     session.open();
+                    if (stopped.getAsBoolean()) throw new InterruptedException("UiAutomation cancelled");
                     return session;
+                } catch (InterruptedException e) {
+                    session.close();
+                    throw e;
                 } catch (Exception e) {
                     session.close();
                     if (attempt >= 3) throw e;
@@ -156,16 +170,18 @@ public class VDisplayHelper {
             }
 
             mGetWindowsOnAllDisplays = uiaCls.getMethod("getWindowsOnAllDisplays");
-            mGetRootInActiveWindow = uiaCls.getMethod("getRootInActiveWindow");
             Class<?> winCls = Class.forName("android.view.accessibility.AccessibilityWindowInfo");
             mWinGetRoot = winCls.getMethod("getRoot");
             mWinIsActive = winCls.getMethod("isActive");
-            mWinIsFocused = winCls.getMethod("isFocused");
+            mWinGetType = winCls.getMethod("getType");
+            mWinGetLayer = winCls.getMethod("getLayer");
             Class<?> nodeCls = Class.forName("android.view.accessibility.AccessibilityNodeInfo");
             mGetPkg = nodeCls.getMethod("getPackageName");
             mGetDesc = nodeCls.getMethod("getContentDescription");
             mGetText = nodeCls.getMethod("getText");
             mIsEnabled = nodeCls.getMethod("isEnabled");
+            mIsVisibleToUser = nodeCls.getMethod("isVisibleToUser");
+            mPerformAction = nodeCls.getMethod("performAction", int.class);
             mGetChildCount = nodeCls.getMethod("getChildCount");
             mGetChild = nodeCls.getMethod("getChild", int.class);
             Class<?> rectCls = Class.forName("android.graphics.Rect");
@@ -200,16 +216,32 @@ public class VDisplayHelper {
 
         synchronized boolean chatGptFocusedOnMain() {
             try {
+                List<MainWindow> windows = new ArrayList<>();
                 for (Object window : windows(0)) {
                     try {
-                        if (Boolean.TRUE.equals(mWinIsActive.invoke(window))
-                                && Boolean.TRUE.equals(mWinIsFocused.invoke(window))) {
-                            return chatGptRoot(mWinGetRoot.invoke(window));
-                        }
+                        int type = (Integer) mWinGetType.invoke(window);
+                        // An IME can be focused while its application window stays active.
+                        if (type != TYPE_APPLICATION) continue;
+                        boolean active = (Boolean) mWinIsActive.invoke(window);
+                        if (active) windows.add(new MainWindow(type, true, (Integer) mWinGetLayer.invoke(window),
+                                chatGptRoot(mWinGetRoot.invoke(window))));
                     } catch (Exception ignored) {}
                 }
+                return focusedChatGptWindow(windows);
             } catch (Exception ignored) {}
             return false;
+        }
+
+        synchronized boolean tapLiveEnd(int displayId, long deadline) {
+            if (Thread.currentThread().isInterrupted() || remainingMillis(deadline) == 0) return false;
+            UiSnapshot live = snapshot(displayId);
+            if (live.endBtn == null || Thread.currentThread().isInterrupted() || remainingMillis(deadline) == 0) return false;
+            try {
+                // AccessibilityNodeInfo.ACTION_CLICK
+                if (Boolean.TRUE.equals(mPerformAction.invoke(live.endNode, 16))) return true;
+            } catch (Exception ignored) {}
+            return injectTap(displayId, live.endBtn.cx(), live.endBtn.cy(),
+                    () -> remainingMillis(deadline) > 0, deadline);
         }
 
         synchronized UiSnapshot snapshot(int displayId) {
@@ -224,21 +256,16 @@ public class VDisplayHelper {
                         if (chatGptRoot(root)) walkNode(root, snap, labelBoxes, labelLevels, 0);
                     } catch (Exception ignored) {}
                 }
-                if (wins.isEmpty() && displayId == 0) {
-                    Object root = mGetRootInActiveWindow.invoke(uia);
-                    if (chatGptRoot(root)) walkNode(root, snap, labelBoxes, labelLevels, 0);
-                }
             } catch (Exception ignored) {}
             snap.resolveSliderLabel(labelBoxes, labelLevels);
             return snap;
         }
 
-        private void walkNode(Object node, UiSnapshot snap, List<Box> labelBoxes, List<String> labelLevels, int depth) throws Exception {
+        void walkNode(Object node, UiSnapshot snap, List<Box> labelBoxes, List<String> labelLevels, int depth) throws Exception {
             if (node == null || depth > 128) return;
             CharSequence pkgCs = (CharSequence) mGetPkg.invoke(node);
             if (pkgCs != null && CHATGPT_PKG.equals(pkgCs.toString())) {
-                boolean enabled = (Boolean) mIsEnabled.invoke(node);
-                if (enabled) {
+                if ((Boolean) mIsVisibleToUser.invoke(node) && (Boolean) mIsEnabled.invoke(node)) {
                     CharSequence descCs = (CharSequence) mGetDesc.invoke(node);
                     CharSequence txtCs = (CharSequence) mGetText.invoke(node);
                     String desc = descCs == null ? "" : descCs.toString().trim();
@@ -262,8 +289,10 @@ public class VDisplayHelper {
                                 snap.sliderBar = box;
                             } else if (dl.equals("关闭") || dl.equals("close")) {
                                 snap.closeBtn = box;
-                            } else if (dl.equals("结束") || dl.equals("end") || dl.equals("end voice") || dl.equals("end voice mode")) {
+                            } else if (snap.endBtn == null && (dl.equals("结束") || dl.equals("end")
+                                    || dl.equals("end voice") || dl.equals("end voice mode"))) {
                                 snap.endBtn = box;
+                                snap.endNode = node;
                             } else if (dl.equals("编辑菜单") || dl.equals("edit menu")
                                     || dl.equals("朗读") || dl.equals("read aloud")
                                     || dl.equals("分享") || dl.equals("share")) {
@@ -291,10 +320,32 @@ public class VDisplayHelper {
         }
     }
 
+    static final class MainWindow {
+        final int type, layer;
+        final boolean active, chatGpt;
+
+        MainWindow(int type, boolean active, int layer, boolean chatGpt) {
+            this.type = type;
+            this.active = active;
+            this.layer = layer;
+            this.chatGpt = chatGpt;
+        }
+    }
+
+    static boolean focusedChatGptWindow(List<MainWindow> windows) {
+        MainWindow top = null;
+        for (MainWindow window : windows) {
+            if (window.type == TYPE_APPLICATION && window.active && (top == null || window.layer > top.layer)) {
+                top = window;
+            }
+        }
+        return top != null && top.chatGpt;
+    }
+
     static String parseLevel(String s) {
         if (s == null || s.isEmpty()) return "unknown";
         String low = s.toLowerCase(Locale.ROOT).replace('\u00a0', ' ');
-        if (low.matches(".*(^|[^a-z])pro([^a-z]|$).*")) return "pro";
+        if (PRO_LABEL.matcher(low).find()) return "pro";
         if (low.contains("极高") || low.contains("extra high") || low.contains("extra-high") || low.contains("xhigh")) {
             return "xhigh";
         }
@@ -306,6 +357,8 @@ public class VDisplayHelper {
         }
         return "unknown";
     }
+
+    private static final Pattern PRO_LABEL = Pattern.compile("(?<![a-z])pro(?![a-z])");
 
     static boolean isSliderLabelText(String s) {
         if (s == null || s.isEmpty() || s.length() > 28) return false;
@@ -355,8 +408,8 @@ public class VDisplayHelper {
         return f.get(dmg);
     }
 
-    private static Object sCachedPm;
-    private static Object sCachedWm;
+    private static volatile Object sCachedPm;
+    private static volatile Object sCachedWm;
 
     private static Object getIPowerManager() throws Exception {
         if (sCachedPm != null) return sCachedPm;
@@ -402,7 +455,7 @@ public class VDisplayHelper {
         try { ir.getClass().getMethod("close").invoke(ir); } catch (Throwable ignored) {}
     }
 
-    private static long uptimeMillis() throws Exception {
+    private static long uptimeMillis() throws ReflectiveOperationException {
         return (Long) Class.forName("android.os.SystemClock").getMethod("uptimeMillis").invoke(null);
     }
 
@@ -455,8 +508,42 @@ public class VDisplayHelper {
         }
     }
 
-    private static boolean injectTap(int displayId, float x, float y, BooleanSupplier mayTap) {
+    interface TapEvent {
+        boolean send(int action) throws Exception;
+    }
+
+    static boolean dispatchTap(TapEvent event, BooleanSupplier mayTap, BooleanSupplier fallback) {
         if (!mayTap.getAsBoolean()) return false;
+        boolean cancel = true;
+        try {
+            if (!event.send(ACTION_DOWN)) {
+                cancel = false;
+                return mayTap.getAsBoolean() && fallback.getAsBoolean();
+            }
+            Thread.sleep(45);
+            if (!mayTap.getAsBoolean()) return false;
+            boolean up = event.send(ACTION_UP);
+            cancel = !up;
+            return up;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (cancel) {
+                try { event.send(ACTION_CANCEL); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static boolean injectTap(int displayId, float x, float y, BooleanSupplier mayTap, long deadline) {
+        BooleanSupplier allowed = () -> !Thread.currentThread().isInterrupted()
+                && remainingMillis(deadline) > 0 && mayTap.getAsBoolean();
+        BooleanSupplier fallback = () -> execOut(() -> !allowed.getAsBoolean(), deadline,
+                "input", "-d", String.valueOf(displayId), "tap",
+                String.valueOf(Math.round(x)), String.valueOf(Math.round(y))).ok();
+        if (!allowed.getAsBoolean()) return false;
         try {
             Class<?> meCls = Class.forName("android.view.MotionEvent");
             Class<?> ppCls = Class.forName("android.view.MotionEvent$PointerProperties");
@@ -488,27 +575,20 @@ public class VDisplayHelper {
             Object img = imgCls.getMethod("getInstance").invoke(null);
             Method inject = imgCls.getMethod("injectInputEvent", Class.forName("android.view.InputEvent"), int.class);
 
-            if (!mayTap.getAsBoolean()) return false;
             long downTime = uptimeMillis();
-            Object down = obtain.invoke(null, downTime, downTime, ACTION_DOWN, 1, ppArr, pcArr,
-                    0, 0, 1.0f, 1.0f, 0, 0, SOURCE_TOUCHSCREEN, 0);
-            setDisplayId.invoke(down, displayId);
-            boolean ok1 = (Boolean) inject.invoke(img, down, INJECT_MODE_WAIT_FOR_FINISH);
-            recycle.invoke(down);
-
-            Thread.sleep(45);
-
-            long upTime = uptimeMillis();
-            Object up = obtain.invoke(null, downTime, upTime, ACTION_UP, 1, ppArr, pcArr,
-                    0, 0, 1.0f, 1.0f, 0, 0, SOURCE_TOUCHSCREEN, 0);
-            setDisplayId.invoke(up, displayId);
-            boolean ok2 = (Boolean) inject.invoke(img, up, INJECT_MODE_WAIT_FOR_FINISH);
-            recycle.invoke(up);
-            if (ok1) return ok2;
-        } catch (Throwable ignored) {}
-        if (!mayTap.getAsBoolean()) return false;
-        return execOut("input", "-d", String.valueOf(displayId), "tap",
-                String.valueOf(Math.round(x)), String.valueOf(Math.round(y))).ok();
+            return dispatchTap(action -> {
+                Object event = obtain.invoke(null, downTime, uptimeMillis(), action, 1, ppArr, pcArr,
+                        0, 0, 1.0f, 1.0f, 0, 0, SOURCE_TOUCHSCREEN, 0);
+                try {
+                    setDisplayId.invoke(event, displayId);
+                    return (Boolean) inject.invoke(img, event, action == ACTION_CANCEL ? 0 : INJECT_MODE_WAIT_FOR_FINISH);
+                } finally {
+                    try { recycle.invoke(event); } catch (Exception ignored) {}
+                }
+            }, allowed, fallback);
+        } catch (ReflectiveOperationException | LinkageError ignored) {
+            return allowed.getAsBoolean() && fallback.getAsBoolean();
+        }
     }
 
     static final class CommandResult {
@@ -518,45 +598,65 @@ public class VDisplayHelper {
         boolean ok() { return code == 0 && !output.contains("Error:") && !output.contains("Exception"); }
     }
 
-    private static CommandResult execOut(String... cmd) {
-        return execOut(NEVER_STOP, cmd);
+    private static long nowMillis() {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+    }
+
+    private static long remainingMillis(long deadline) {
+        return Math.max(0, deadline - nowMillis());
+    }
+
+    private static boolean awaitBounded(FutureTask<Boolean> task, long budget, String name) throws InterruptedException {
+        Thread worker = new Thread(task, name);
+        worker.setDaemon(true);
+        worker.start();
+        try {
+            return task.get(budget, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException e) {
+            log(name + ": " + e);
+            return false;
+        } finally {
+            task.cancel(true);
+        }
     }
 
     private static CommandResult execOut(BooleanSupplier stopped, String... cmd) {
+        return execOut(stopped, nowMillis() + 5000, cmd);
+    }
+
+    private static CommandResult execOut(BooleanSupplier stopped, long deadline, String... cmd) {
         Process process = null;
         try {
             if (stopped.getAsBoolean()) return new CommandResult(-1, "cancelled");
+            if (remainingMillis(deadline) == 0) return new CommandResult(-1, "timeout");
             Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
             process = p;
             ByteArrayOutputStream output = new ByteArrayOutputStream();
+            AtomicBoolean incomplete = new AtomicBoolean();
             Thread reader = new Thread(() -> {
                 try (InputStream in = p.getInputStream()) {
                     byte[] buffer = new byte[4096];
                     for (int n; (n = in.read(buffer)) != -1; ) {
-                        if (output.size() < 262144) output.write(buffer, 0, n);
+                        int count = Math.min(n, 262144 - output.size());
+                        output.write(buffer, 0, count);
+                        if (count < n) incomplete.set(true);
                     }
-                } catch (IOException ignored) {}
+                } catch (IOException e) {
+                    incomplete.set(true);
+                }
             }, "b2c-command-output");
             reader.setDaemon(true);
             reader.start();
-            boolean complete = false;
-            if (stopped == NEVER_STOP) {
-                complete = p.waitFor(5, TimeUnit.SECONDS);
-            } else {
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (!stopped.getAsBoolean() && System.nanoTime() < deadline) {
-                    if (p.waitFor(200, TimeUnit.MILLISECONDS)) {
-                        complete = true;
-                        break;
-                    }
+            while (!stopped.getAsBoolean() && remainingMillis(deadline) > 0) {
+                if (p.waitFor(Math.min(100, remainingMillis(deadline)), TimeUnit.MILLISECONDS)) {
+                    long joinMs = Math.min(200, remainingMillis(deadline));
+                    if (joinMs > 0) reader.join(joinMs);
+                    if (reader.isAlive() || incomplete.get()) return new CommandResult(-1, "incomplete output");
+                    return new CommandResult(p.exitValue(), output.toString("UTF-8"));
                 }
             }
-            if (complete) {
-                reader.join(200);
-                return new CommandResult(p.exitValue(), output.toString("UTF-8"));
-            }
             p.destroyForcibly();
-            return new CommandResult(-1, stopped.getAsBoolean() ? "cancelled" : "timeout after 5s");
+            return new CommandResult(-1, stopped.getAsBoolean() ? "cancelled" : "timeout");
         } catch (Exception e) {
             if (process != null) process.destroyForcibly();
             if (e instanceof InterruptedException) Thread.currentThread().interrupt();
@@ -564,32 +664,60 @@ public class VDisplayHelper {
         }
     }
 
-    private enum VoiceService { ACTIVE, INACTIVE, UNKNOWN }
+    enum VoiceService { ACTIVE, INACTIVE, UNKNOWN }
 
     private static VoiceService voiceService(BooleanSupplier stopped) {
-        CommandResult result = execOut(stopped, "dumpsys", "-t", "1", "activity", "services", CHATGPT_PKG);
-        if (!result.ok() || result.output.contains("DUMP TIMEOUT")) return VoiceService.UNKNOWN;
+        return voiceService(stopped, nowMillis() + 1500);
+    }
+
+    private static VoiceService voiceService(BooleanSupplier stopped, long deadline) {
+        CommandResult result = execOut(stopped, deadline, "dumpsys", "-t", "1", "activity", "services", CHATGPT_PKG);
+        if (!result.ok() || result.output.contains("DUMP TIMEOUT") || result.output.contains("Permission Denial")
+                || !result.output.contains("ACTIVITY MANAGER SERVICES")) return VoiceService.UNKNOWN;
         return result.output.contains(VOICE_SERVICE) ? VoiceService.ACTIVE : VoiceService.INACTIVE;
     }
 
     private static boolean isMainScreenUnlocked(BooleanSupplier stopped) {
+        return isMainScreenUnlocked(stopped, nowMillis() + 2500);
+    }
+
+    private static boolean isMainScreenUnlocked(BooleanSupplier stopped, long deadline) {
+        if (stopped.getAsBoolean() || remainingMillis(deadline) == 0) return false;
+        boolean on;
         try {
-            Object pm = getIPowerManager();
-            Object wm = getIWindowManager();
-            boolean interactive = (Boolean) pm.getClass().getMethod("isInteractive").invoke(pm);
-            return interactive && !(Boolean) wm.getClass().getMethod("isKeyguardLocked").invoke(wm);
-        } catch (Exception ignored) {}
-        CommandResult power = execOut(stopped, "dumpsys", "-t", "1", "power");
-        if (!power.ok() || !power.output.contains("mWakefulness=Awake")
-                || power.output.contains("Display Power: state=OFF") || power.output.contains("Display Power: state=DOZE")) {
-            return false;
+            Class<?> manager = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Object global = manager.getMethod("getInstance").invoke(null);
+            Object info = manager.getMethod("getDisplayInfo", int.class).invoke(global, 0);
+            // android.view.Display.STATE_ON
+            on = info.getClass().getField("state").getInt(info) == 2;
+        } catch (Exception ignored) {
+            CommandResult display = execOut(stopped, deadline, "dumpsys", "-t", "1", "display");
+            on = display.ok() && mainDisplayOn(display.output);
         }
-        CommandResult trust = execOut(stopped, "dumpsys", "-t", "1", "trust");
+        if (!on || stopped.getAsBoolean() || remainingMillis(deadline) == 0) return false;
+        try {
+            Object wm = getIWindowManager();
+            return !(Boolean) wm.getClass().getMethod("isKeyguardLocked").invoke(wm);
+        } catch (Exception ignored) {}
+        CommandResult trust = execOut(stopped, deadline, "dumpsys", "-t", "1", "trust");
         if (!trust.ok() || !trust.output.matches("(?s).*\\(current\\)[^\\n]*deviceLocked=(0|false)([,\\s]|$).*")) {
             return false;
         }
-        CommandResult policy = execOut(stopped, "dumpsys", "-t", "1", "window", "policy");
+        CommandResult policy = execOut(stopped, deadline, "dumpsys", "-t", "1", "window", "policy");
         return policy.ok() && keyguardHidden(policy.output);
+    }
+
+    static boolean mainDisplayOn(String dump) {
+        boolean main = false;
+        for (String line : dump.split("\n")) {
+            String value = line.trim();
+            if (value.matches("Display \\d+:") || value.matches("mDisplayId=\\d+")) {
+                main = value.equals("Display 0:") || value.equals("mDisplayId=0");
+            } else if (main && (value.startsWith("mBaseDisplayInfo=") || value.startsWith("mDisplayInfo="))) {
+                return value.matches(".*\\bstate[= ]+ON(?:[, }].*|$)");
+            }
+        }
+        return false;
     }
 
     static boolean keyguardHidden(String policy) {
@@ -615,9 +743,12 @@ public class VDisplayHelper {
 
     private static boolean mainChatGptFocused(BooleanSupplier stopped) {
         CommandResult result = execOut(stopped, "dumpsys", "-t", "1", "window", "displays");
-        if (!result.ok()) return false;
+        return result.ok() && mainChatGptFocused(result.output);
+    }
+
+    static boolean mainChatGptFocused(String output) {
         boolean main = false;
-        for (String line : result.output.split("\n")) {
+        for (String line : output.split("\n")) {
             if (line.contains("Display: mDisplayId=")) {
                 main = line.matches(".*mDisplayId=0(\\s.*)?");
             } else if (main && line.contains("mCurrentFocus=") && line.contains(CHATGPT_PKG + "/")) {
@@ -633,6 +764,8 @@ public class VDisplayHelper {
         boolean stopped();
         long now();
         void pause(long milliseconds) throws InterruptedException;
+        default VoiceUi forRecovery(long deadline) { return this; }
+        default boolean endVoice() { return VDisplayHelper.tap(this, snapshot().endBtn); }
     }
 
     private static final class AndroidVoiceUi implements VoiceUi {
@@ -640,20 +773,27 @@ public class VDisplayHelper {
         final int display;
         final Object power;
         final BooleanSupplier stop;
+        final long deadline;
 
         AndroidVoiceUi(UiaSession uia, int display, Object power, BooleanSupplier stop) {
+            this(uia, display, power, stop, Long.MAX_VALUE);
+        }
+
+        AndroidVoiceUi(UiaSession uia, int display, Object power, BooleanSupplier stop, long deadline) {
             this.uia = uia;
             this.display = display;
             this.power = power;
             this.stop = stop;
+            this.deadline = deadline;
         }
 
-        public UiSnapshot snapshot() { return uia.snapshot(display); }
-        public boolean stopped() { return stop.getAsBoolean(); }
-        public long now() { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime()); }
+        public UiSnapshot snapshot() { return stopped() ? new UiSnapshot() : uia.snapshot(display); }
+        public boolean stopped() { return Thread.currentThread().isInterrupted() || stop.getAsBoolean() || now() >= deadline; }
+        public long now() { return nowMillis(); }
         public void pause(long ms) throws InterruptedException {
             while (ms > 0 && !stopped()) {
-                long step = Math.min(200, ms);
+                long step = Math.min(Math.min(200, ms), remainingMillis(deadline));
+                if (step == 0) return;
                 Thread.sleep(step);
                 ms -= step;
             }
@@ -663,9 +803,29 @@ public class VDisplayHelper {
             synchronized (uia) {
                 if (stopped()) return false;
                 if (display > 0) wakeVirtualDisplay(power, display);
-                return injectTap(display, x, y, () -> !stopped()
-                        && (display > 0 || (isMainScreenUnlocked(stop) && uia.chatGptFocusedOnMain())));
+                long tapDeadline = Math.min(deadline, now() + 2500);
+                return injectTap(display, x, y, () -> !stopped() && (display > 0
+                        || (isMainScreenUnlocked(stop, tapDeadline) && uia.chatGptFocusedOnMain())), tapDeadline);
             }
+        }
+
+        public VoiceUi forRecovery(long recoveryDeadline) {
+            return new AndroidVoiceUi(uia, display, power, NEVER_STOP, recoveryDeadline);
+        }
+
+        public boolean endVoice() {
+            if (display == 0 && (!isMainScreenUnlocked(this::stopped, deadline) || !uia.chatGptFocusedOnMain())) return false;
+            if (stopped() || !uia.tapLiveEnd(display, deadline)) return false;
+            while (!stopped()) {
+                if (voiceService(this::stopped, Math.min(deadline, now() + 500)) == VoiceService.INACTIVE) return true;
+                try {
+                    pause(150);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return false;
         }
     }
 
@@ -677,10 +837,10 @@ public class VDisplayHelper {
         return ui.tap(Math.round(slider.left + slider.width() * (permille / 1000.0f)), slider.cy());
     }
 
-    private static boolean closeSlider(VoiceUi ui, UiSnapshot snap) {
+    static boolean closeSlider(VoiceUi ui, UiSnapshot snap) {
         if (snap.closeBtn != null) return tap(ui, snap.closeBtn);
         Box bar = snap.sliderBar;
-        return bar != null && ui.tap(bar.cx(), Math.max(200, bar.top - bar.height() * 2));
+        return bar != null && ui.tap(bar.cx(), Math.max(120, Math.min(bar.top / 3, bar.top - 450)));
     }
 
     private static UiSnapshot awaitSlider(VoiceUi ui, long deadline) throws InterruptedException {
@@ -704,9 +864,27 @@ public class VDisplayHelper {
     enum EffortResult { XHIGH, NOT_CONFIRMED, UNSAFE }
 
     static EffortResult ensureVoiceEffortXhigh(VoiceUi ui, long timeoutMs) throws InterruptedException {
+        AtomicBoolean mayBePro = new AtomicBoolean();
+        boolean confirmed = false;
+        boolean restored = true;
+        try {
+            confirmed = adjustVoiceEffort(ui, timeoutMs, mayBePro);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+        } finally {
+            if (!confirmed && mayBePro.get()) restored = recoverEffort(ui);
+        }
+        if (confirmed) return EffortResult.XHIGH;
+        if (!restored) return EffortResult.UNSAFE;
+        log("EFFORT_XHIGH_UNCONFIRMED");
+        return EffortResult.NOT_CONFIRMED;
+    }
+
+    private static boolean adjustVoiceEffort(VoiceUi ui, long timeoutMs, AtomicBoolean mayBePro) throws InterruptedException {
         long deadline = ui.now() + timeoutMs;
         UiSnapshot snap = ui.snapshot();
-        boolean mayBePro = false;
+        if ("pro".equals(snap.effortLevel) || "pro".equals(snap.sliderLabelLevel)) mayBePro.set(true);
         int position = 725;
         for (int attempt = 0; attempt < 5 && !ui.stopped() && ui.now() < deadline; attempt++) {
             while (!ui.stopped() && ui.now() < deadline && !snap.hasEffortControls()) {
@@ -716,29 +894,29 @@ public class VDisplayHelper {
             if (ui.stopped() || !snap.hasEffortControls()) break;
             String selected = snap.sliderBar == null ? snap.effortLevel : snap.sliderLabelLevel;
             if ("pro".equals(selected)) {
-                mayBePro = true;
+                mayBePro.set(true);
                 position = nextSliderPosition(selected, position);
                 if (position == SAFE_LOW_PERMILLE) break;
             }
             if (snap.sliderBar == null) {
                 if ("xhigh".equals(selected)) {
                     log("EFFORT_CONFIRMED_XHIGH");
-                    return EffortResult.XHIGH;
+                    return true;
                 }
                 if (!tap(ui, snap.effortBtn)) break;
                 snap = awaitSlider(ui, Math.min(deadline, ui.now() + 1800));
                 if (snap.sliderBar == null) continue;
                 if ("pro".equals(snap.sliderLabelLevel) && !"pro".equals(selected)) {
-                    mayBePro = true;
+                    mayBePro.set(true);
                     position = nextSliderPosition("pro", position);
                     if (position == SAFE_LOW_PERMILLE) break;
                 }
             }
 
             if (!"xhigh".equals(snap.sliderLabelLevel)) {
+                // A changed layout can select Pro even if the injection reports failure.
+                mayBePro.set(true);
                 if (!tapSlider(ui, snap.sliderBar, position)) break;
-                // Even a plausible coordinate can hit Pro if the slider layout changes.
-                mayBePro = true;
                 ui.pause(220);
                 snap = ui.snapshot();
             }
@@ -757,34 +935,39 @@ public class VDisplayHelper {
                     if (snap.sliderBar == null && snap.effortBtn != null) break;
                 }
             }
-            if (snap.sliderBar == null && "xhigh".equals(snap.effortLevel)) {
+            if (!ui.stopped() && snap.sliderBar == null && "xhigh".equals(snap.effortLevel)) {
                 log("EFFORT_CONFIRMED_XHIGH");
-                return EffortResult.XHIGH;
+                return true;
             }
             if (snap.sliderBar == null && "lower".equals(snap.effortLevel)) {
                 position = nextSliderPosition("lower", position);
             }
         }
-        if (!ui.stopped()) {
-            // Re-read the latest controls before correcting. If the safe level cannot be
-            // confirmed, end this voice UI when it is still safe to interact with it.
-            snap = ui.snapshot();
-            if (mayBePro || "pro".equals(snap.effortLevel) || "pro".equals(snap.sliderLabelLevel)) {
-                if (!restoreSafeEffort(ui, snap)) {
-                    log(tap(ui, ui.snapshot().endBtn) ? "EFFORT_PRO_HANGUP" : "EFFORT_PRO_UNCONFIRMED");
-                    return EffortResult.UNSAFE;
-                }
-            }
-        }
-        log("EFFORT_XHIGH_UNCONFIRMED");
-        return EffortResult.NOT_CONFIRMED;
+        return false;
     }
 
-    static boolean restoreSafeEffort(VoiceUi ui, UiSnapshot snap) throws InterruptedException {
-        for (int attempt = 0; attempt < 2 && !ui.stopped(); attempt++) {
+    private static boolean recoverEffort(VoiceUi ui) throws InterruptedException {
+        boolean interrupted = Thread.interrupted();
+        long deadline = ui.now() + EFFORT_RECOVERY_MS;
+        VoiceUi recovery = ui.forRecovery(deadline);
+        FutureTask<Boolean> task = new FutureTask<>(() -> {
+            if (restoreSafeEffort(recovery, recovery.snapshot(), deadline - 350)) return true;
+            log(recovery.endVoice() ? "EFFORT_PRO_HANGUP" : "EFFORT_PRO_UNCONFIRMED");
+            // A hung up call must never become ACTIVE.
+            return false;
+        });
+        try {
+            return awaitBounded(task, EFFORT_RECOVERY_MS, "b2c-effort-recovery");
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
+    private static boolean restoreSafeEffort(VoiceUi ui, UiSnapshot snap, long deadline) throws InterruptedException {
+        for (int attempt = 0; attempt < 2 && !ui.stopped() && ui.now() < deadline; attempt++) {
             if (snap.sliderBar == null && "lower".equals(snap.effortLevel)) return true;
             if (snap.sliderBar == null && tap(ui, snap.effortBtn)) {
-                snap = awaitSlider(ui, ui.now() + 500);
+                snap = awaitSlider(ui, Math.min(deadline, ui.now() + 400));
             }
             if (snap.sliderBar != null && tapSlider(ui, snap.sliderBar, SAFE_LOW_PERMILLE)) {
                 ui.pause(220);
@@ -823,24 +1006,40 @@ public class VDisplayHelper {
         ui.pause(250);
         boolean clickedStart = false;
         long retryAt = 0;
+        long homeSince = -1;
+        long voiceSince = -1;
         while (!ui.stopped() && ui.now() < deadline) {
             UiSnapshot snap = ui.snapshot();
-            if (snap.inVoice()) {
-                if (clickedStart && snap.hasEffortControls() && !snap.inExistingChat) return true;
-            } else if (snap.newChatBtn != null || snap.inExistingChat) {
+            if (snap.newChatBtn != null || snap.inExistingChat) {
                 clickedStart = false;
-                if (ui.now() >= retryAt && tap(ui, snap.newChatBtn)) {
+                homeSince = voiceSince = -1;
+                if (!snap.inVoice() && ui.now() >= retryAt && tap(ui, snap.newChatBtn)) {
                     retryAt = ui.now() + 700;
                     ui.pause(250);
                     continue;
                 }
-            } else if (ui.now() >= retryAt && snap.startBtn != null) {
-                startingVoice.run();
-                if (tap(ui, snap.startBtn)) {
-                    clickedStart = true;
-                    retryAt = ui.now() + 1500;
-                    ui.pause(220);
-                    continue;
+            } else if (snap.inVoice()) {
+                homeSince = -1;
+                if (clickedStart && snap.hasEffortControls()) {
+                    if (voiceSince < 0) voiceSince = ui.now();
+                    if (ui.now() - voiceSince >= 450) return true;
+                } else {
+                    voiceSince = -1;
+                }
+            } else {
+                voiceSince = -1;
+                if (snap.startBtn == null) {
+                    homeSince = -1;
+                } else {
+                    if (homeSince < 0) homeSince = ui.now();
+                    if (ui.now() >= retryAt && ui.now() - homeSince >= 450) {
+                        startingVoice.run();
+                        if (tap(ui, snap.startBtn)) {
+                            clickedStart = true;
+                            homeSince = -1;
+                            retryAt = ui.now() + 1500;
+                        }
+                    }
                 }
             }
             ui.pause(110);
@@ -852,6 +1051,7 @@ public class VDisplayHelper {
     private static int runMainDisplayFlow(boolean appMode) {
         BooleanSupplier stopped = () -> sStopRequested;
         AtomicBoolean cleaned = new AtomicBoolean();
+        CountDownLatch finished = new CountDownLatch(1);
         UiaSession[] session = new UiaSession[1];
         Runnable cleanup = () -> {
             synchronized (session) {
@@ -860,7 +1060,8 @@ public class VDisplayHelper {
         };
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             sStopRequested = true;
-            cleanup.run();
+            try { finished.await(1400, TimeUnit.MILLISECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
         }, "b2c-main-cleanup"));
         try {
             if (!isMainScreenUnlocked(stopped)) {
@@ -878,19 +1079,46 @@ public class VDisplayHelper {
             log("MAIN_FLOW_ERROR: " + e);
             return 1;
         } finally {
-            cleanup.run();
+            try { cleanup.run(); } finally { finished.countDown(); }
         }
+    }
+
+    static boolean confirmHangup(Supplier<VoiceService> service, BooleanSupplier tapEnd,
+                                 BooleanSupplier expired, long deadline) throws InterruptedException {
+        int attempts = 0;
+        long nextTap = 0;
+        while (!expired.getAsBoolean()) {
+            if (service.get() == VoiceService.INACTIVE) return !expired.getAsBoolean();
+            if (expired.getAsBoolean()) break;
+            if (attempts < 2 && nowMillis() >= nextTap) {
+                boolean clicked = tapEnd.getAsBoolean();
+                attempts++;
+                nextTap = nowMillis() + (clicked ? 700 : 200);
+            }
+            long pause = Math.min(150, remainingMillis(deadline));
+            if (pause > 0) Thread.sleep(pause);
+        }
+        return false;
+    }
+
+    static String exitReason(String reason, boolean stopped, boolean signal) {
+        if (!"HANDOFF_TO_MAIN_DISPLAY".equals(reason) && stopped && !signal) return "STOP_REQUESTED";
+        return reason;
+    }
+
+    static String hangupReason(String reason, boolean confirmed) {
+        return confirmed ? reason : "HANGUP_UNCONFIRMED";
     }
 
     private static final class VscreenSession {
         final File stateFile, stopMarker;
         final int pid;
-        final long started = System.currentTimeMillis() / 1000;
+        final long started;
         final AtomicBoolean cleaned = new AtomicBoolean();
+        final CountDownLatch finished = new CountDownLatch(1);
         Object dm, callback, power, reader, imageThread;
         UiaSession uia;
         int display = -1;
-        Box recordedEnd;
         volatile boolean mayOwnVoice;
         volatile String reason = "ERROR";
 
@@ -898,6 +1126,7 @@ public class VDisplayHelper {
             stateFile = new File(statePath).getAbsoluteFile();
             stopMarker = new File(stopPath);
             pid = (Integer) Class.forName("android.os.Process").getMethod("myPid").invoke(null);
+            started = (Long) Class.forName("android.os.SystemClock").getMethod("elapsedRealtime").invoke(null) / 1000;
         }
 
         boolean stopped() {
@@ -946,9 +1175,9 @@ public class VDisplayHelper {
             return uia;
         }
 
-        synchronized boolean activate() throws IOException {
+        synchronized boolean activate(EffortResult effort) throws IOException {
             if (stopped() || cleaned.get()) return false;
-            reason = "CONNECTED";
+            reason = effort == EffortResult.XHIGH ? "CONNECTED" : "EFFORT_XHIGH_UNCONFIRMED";
             publish("ACTIVE");
             uia.close();
             uia = null;
@@ -956,46 +1185,41 @@ public class VDisplayHelper {
         }
 
         private boolean hangup() throws InterruptedException {
-            wakeVirtualDisplay(power, display);
-            try {
-                if (uia == null) uia = UiaSession.connect(() -> false);
-                Box live = uia.snapshot(display).endBtn;
-                Box end = live == null ? recordedEnd : live;
-                if (end != null) {
-                    for (int attempt = 0; attempt < 2; attempt++) {
-                        if (injectTap(display, end.cx(), end.cy(), () -> true)) {
-                            for (int wait = 0; wait < 5; wait++) {
-                                Thread.sleep(200);
-                                if (voiceService(NEVER_STOP) == VoiceService.INACTIVE) return true;
-                            }
+            long deadline = nowMillis() + HANGUP_BUDGET_MS;
+            BooleanSupplier expired = () -> Thread.currentThread().isInterrupted() || remainingMillis(deadline) == 0;
+            UiaSession[] automation = {uia};
+            uia = null;
+            FutureTask<Boolean> task = new FutureTask<>(() -> confirmHangup(
+                    () -> voiceService(expired, Math.min(deadline, nowMillis() + 850)),
+                    () -> {
+                        try {
+                            if (expired.getAsBoolean()) return false;
+                            if (automation[0] == null) automation[0] = UiaSession.connect(expired);
+                            if (expired.getAsBoolean()) return false;
+                            wakeVirtualDisplay(power, display);
+                            return automation[0].tapLiveEnd(display, deadline);
+                        } catch (Exception e) {
+                            log("HANGUP_TAP_FAILED: " + e);
+                            return false;
                         }
-                        wakeVirtualDisplay(power, display);
-                        Box refreshed = uia.snapshot(display).endBtn;
-                        if (refreshed != null) end = refreshed;
+                    }, expired, deadline)) {
+                @Override public void run() {
+                    try {
+                        super.run();
+                    } finally {
+                        // A slow disconnect cannot change a confirmed service result.
+                        if (automation[0] != null) automation[0].close();
                     }
                 }
-            } catch (Exception e) {
-                log("HANGUP_TAP_FAILED: " + e);
-            }
-            if (voiceService(NEVER_STOP) == VoiceService.INACTIVE) return true;
-            if (isMainScreenUnlocked(NEVER_STOP) && mainChatGptFocused(NEVER_STOP)) {
-                reason = "HANDOFF_TO_MAIN_DISPLAY";
-                return true;
-            }
-            CommandResult stop = execOut("am", "stopservice", CHATGPT_PKG + "/" + VOICE_SERVICE);
-            if (!stop.ok()) log("HANGUP_SERVICE_FAILED: " + stop.output.trim());
-            for (int i = 0; i < 3; i++) {
-                if (voiceService(NEVER_STOP) == VoiceService.INACTIVE) return true;
-                Thread.sleep(200);
-            }
-            return false;
+            };
+            return awaitBounded(task, remainingMillis(deadline), "b2c-hangup");
         }
 
         synchronized void cleanup(boolean shouldHangup) {
             if (!cleaned.compareAndSet(false, true)) return;
             publishCleanup("STOPPING");
             try {
-                if (shouldHangup && display > 0 && mayOwnVoice && !hangup()) reason = "HANGUP_UNCONFIRMED";
+                if (shouldHangup && display > 0 && mayOwnVoice) reason = hangupReason(reason, hangup());
             } catch (Exception e) {
                 reason = "HANGUP_UNCONFIRMED";
                 log("HANGUP_ERROR: " + e);
@@ -1022,6 +1246,12 @@ public class VDisplayHelper {
         Method acquire = reader.getClass().getMethod("acquireLatestImage");
         Method close = Class.forName("android.media.Image").getMethod("close");
         Object proxy = Proxy.newProxyInstance(listener.getClassLoader(), new Class<?>[]{listener}, (p, m, args) -> {
+            switch (m.getName()) {
+                case "equals": return p == args[0];
+                case "hashCode": return System.identityHashCode(p);
+                case "toString": return "VDisplay ImageReader listener";
+                default: break;
+            }
             if (m.getName().equals("onImageAvailable")) {
                 try {
                     Object image = acquire.invoke(reader);
@@ -1046,6 +1276,11 @@ public class VDisplayHelper {
         }
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             sStopRequested = true;
+            try {
+                if (session.finished.await(1250, TimeUnit.MILLISECONDS)) return;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
             if (!"HANDOFF_TO_MAIN_DISPLAY".equals(session.reason) && !session.cleaned.get()) session.reason = "SIGNAL";
             session.cleanup(!"HANDOFF_TO_MAIN_DISPLAY".equals(session.reason));
         }, "b2c-vscreen-cleanup"));
@@ -1068,7 +1303,6 @@ public class VDisplayHelper {
                 session.reason = "FRESH_VOICE_UNCONFIRMED";
                 return 1;
             }
-            session.recordedEnd = ui.snapshot().endBtn;
             EffortResult effort = ensureVoiceEffortXhigh(ui, 9000);
             log("XHIGH_READY=" + (effort == EffortResult.XHIGH));
             if (effort == EffortResult.UNSAFE) {
@@ -1078,14 +1312,13 @@ public class VDisplayHelper {
             if (session.stopped()) return 0;
             long connectDeadline = ui.now() + 5000;
             while (!session.stopped() && ui.now() < connectDeadline) {
-                if (voiceService(session::stopped) == VoiceService.ACTIVE) {
-                    Box liveEnd = ui.snapshot().endBtn;
-                    if (liveEnd != null) session.recordedEnd = liveEnd;
+                if (voiceService(session::stopped, Math.min(connectDeadline, ui.now() + 1500)) == VoiceService.ACTIVE
+                        && ui.snapshot().inVoice()) {
                     if (testOnly) {
                         session.reason = "TEST_COMPLETE";
                         return effort == EffortResult.XHIGH ? 0 : 1;
                     }
-                    return session.activate() ? keepVscreenAlive(session) : 0;
+                    return session.activate(effort) ? keepVscreenAlive(session) : 0;
                 }
                 ui.pause(200);
             }
@@ -1097,8 +1330,12 @@ public class VDisplayHelper {
             log("VSCREEN_ERROR: " + e);
             return 1;
         } finally {
-            if (session.stopped() && !sStopRequested) session.reason = "STOP_REQUESTED";
-            session.cleanup(!"HANDOFF_TO_MAIN_DISPLAY".equals(session.reason));
+            if (!session.cleaned.get()) session.reason = exitReason(session.reason, session.stopped(), sStopRequested);
+            try {
+                session.cleanup(!"HANDOFF_TO_MAIN_DISPLAY".equals(session.reason));
+            } finally {
+                session.finished.countDown();
+            }
         }
     }
 
@@ -1107,7 +1344,7 @@ public class VDisplayHelper {
         for (int ticks = 0; !session.stopped(); ticks++) {
             if (ticks == 10) {
                 ticks = 0;
-                if (isMainScreenUnlocked(session::stopped) && mainChatGptFocused(session::stopped)) {
+                if (isMainScreenUnlocked(session::stopped) && mainChatGptFocused(session::stopped) && !session.stopped()) {
                     session.reason = "HANDOFF_TO_MAIN_DISPLAY";
                     return 0;
                 }

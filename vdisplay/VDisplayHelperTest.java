@@ -1,5 +1,6 @@
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
@@ -41,6 +42,7 @@ public class VDisplayHelperTest {
 
     private static final class FakeUi implements VDisplayHelper.VoiceUi {
         final List<Integer> taps = new ArrayList<>();
+        final List<Integer> tapYs = new ArrayList<>();
         long time;
         long stopAt = Long.MAX_VALUE;
         Supplier<VDisplayHelper.UiSnapshot> current;
@@ -48,14 +50,20 @@ public class VDisplayHelperTest {
 
         FakeUi(Supplier<VDisplayHelper.UiSnapshot> current) { this.current = current; }
         public VDisplayHelper.UiSnapshot snapshot() { return current.get(); }
-        public boolean tap(int x, int y) { taps.add(x); onTap.accept(x, y); return true; }
+        public boolean tap(int x, int y) { taps.add(x); tapYs.add(y); onTap.accept(x, y); return true; }
         public boolean stopped() { return time >= stopAt; }
         public long now() { return time; }
         public void pause(long milliseconds) { time += milliseconds; }
+        public VDisplayHelper.VoiceUi forRecovery(long deadline) {
+            stopAt = deadline;
+            return this;
+        }
     }
 
     private static void labels() {
         equal("pro", VDisplayHelper.parseLevel("Adjust effort. Selected 6 Pro."));
+        equal("pro", VDisplayHelper.parseLevel("Adjust effort. 7.1 Pro\nExtra High"));
+        equal("xhigh", VDisplayHelper.parseLevel("Adjust effort. 7.1 Extra High"));
         equal("xhigh", VDisplayHelper.parseLevel("调整强度。已选择 6 极高"));
         equal("xhigh", VDisplayHelper.parseLevel("Extra-high"));
         equal("lower", VDisplayHelper.parseLevel("即时"));
@@ -126,6 +134,21 @@ public class VDisplayHelperTest {
         cancelled.stopAt = 100;
         equal(VDisplayHelper.EffortResult.NOT_CONFIRMED, VDisplayHelper.ensureVoiceEffortXhigh(cancelled, 8000));
         equal(110L, cancelled.now());
+
+        FakeUi cancelledAfterTap = new FakeUi(() -> slider("ambiguous"));
+        cancelledAfterTap.onTap = (x, y) -> {
+            if (x == 725) {
+                cancelledAfterTap.current = () -> slider("pro");
+                cancelledAfterTap.stopAt = cancelledAfterTap.now();
+                Thread.currentThread().interrupt();
+            }
+            if (x == 200) cancelledAfterTap.current = () -> slider("lower");
+            if (x == CLOSE.cx()) cancelledAfterTap.current = () -> effort("lower");
+        };
+        equal(VDisplayHelper.EffortResult.NOT_CONFIRMED, VDisplayHelper.ensureVoiceEffortXhigh(cancelledAfterTap, 8000));
+        equal(true, Thread.interrupted());
+        equal(List.of(725, 200, CLOSE.cx()), cancelledAfterTap.taps);
+        equal("lower", cancelledAfterTap.snapshot().effortLevel);
     }
 
     private static void freshChat() throws Exception {
@@ -145,6 +168,11 @@ public class VDisplayHelperTest {
         equal(true, VDisplayHelper.enterFreshChatVoice(fresh, 8000, () -> {}));
         equal(List.of(NEW.cx(), START.cx()), fresh.taps);
 
+        FakeUi delayedOldChat = new FakeUi(() -> home(false, false));
+        delayedOldChat.current = () -> home(delayedOldChat.now() >= 550, false);
+        equal(false, VDisplayHelper.enterFreshChatVoice(delayedOldChat, 3000, () -> {}));
+        equal(List.of(), delayedOldChat.taps);
+
         FakeUi cancelled = new FakeUi(() -> home(false, false));
         cancelled.stopAt = 100;
         equal(false, VDisplayHelper.enterFreshChatVoice(cancelled, 8000, () -> {}));
@@ -155,10 +183,111 @@ public class VDisplayHelperTest {
         equal(false, VDisplayHelper.keyguardHidden(" Other:\n  showing=false"));
     }
 
+    public static final class Rect {
+        public int left, top, right, bottom;
+    }
+
+    public static final class Node {
+        final String label;
+        final boolean visible;
+        final List<Node> children;
+        Node(String label, boolean visible, Node... children) {
+            this.label = label;
+            this.visible = visible;
+            this.children = List.of(children);
+        }
+        public String pkg() { return "com.openai.chatgpt"; }
+        public String desc() { return label; }
+        public String text() { return ""; }
+        public boolean visible() { return visible; }
+        public boolean enabled() { return true; }
+        public int count() { return children.size(); }
+        public Node child(int i) { return children.get(i); }
+        public void bounds(Rect rect) { rect.right = rect.bottom = 20; }
+    }
+
+    private static void accessibility() throws Exception {
+        VDisplayHelper.MainWindow ime = new VDisplayHelper.MainWindow(2, true, 50, false);
+        VDisplayHelper.MainWindow chat = new VDisplayHelper.MainWindow(1, true, 10, true);
+        VDisplayHelper.MainWindow other = new VDisplayHelper.MainWindow(1, true, 11, false);
+        equal(true, VDisplayHelper.focusedChatGptWindow(List.of(ime, chat)));
+        equal(false, VDisplayHelper.focusedChatGptWindow(List.of(chat, ime, other)));
+        equal(false, VDisplayHelper.focusedChatGptWindow(List.of(ime)));
+        String displayDump = "Display: mDisplayId=0\n mCurrentFocus=Window{com.openai.chatgpt/.Main}\n";
+        equal(true, VDisplayHelper.mainChatGptFocused(displayDump));
+        equal(false, VDisplayHelper.mainChatGptFocused(displayDump.replace("=0", "=19")));
+        String mainOff = "Display 0:\n mDisplayId=0\n mBaseDisplayInfo=DisplayInfo{main, state OFF, flag}\n";
+        equal(false, VDisplayHelper.mainDisplayOn(mainOff + "Display 19:\n mBaseDisplayInfo=DisplayInfo{virtual, state ON, flag}\n"));
+        equal(true, VDisplayHelper.mainDisplayOn(mainOff.replace("OFF", "ON")));
+
+        VDisplayHelper.UiaSession uia = new VDisplayHelper.UiaSession();
+        uia.mGetPkg = Node.class.getMethod("pkg");
+        uia.mGetDesc = Node.class.getMethod("desc");
+        uia.mGetText = Node.class.getMethod("text");
+        uia.mIsVisibleToUser = Node.class.getMethod("visible");
+        uia.mIsEnabled = Node.class.getMethod("enabled");
+        uia.mGetChildCount = Node.class.getMethod("count");
+        uia.mGetChild = Node.class.getMethod("child", int.class);
+        uia.mGetBounds = Node.class.getMethod("bounds", Rect.class);
+        uia.rectCtor = Rect.class.getConstructor();
+        uia.fLeft = Rect.class.getField("left");
+        uia.fTop = Rect.class.getField("top");
+        uia.fRight = Rect.class.getField("right");
+        uia.fBottom = Rect.class.getField("bottom");
+        Node end = new Node("End voice", true);
+        Node nested = end;
+        for (int i = 0; i < 127; i++) nested = new Node("", false, nested);
+        Node root = new Node("New chat", false, new Node("Start voice", false), nested);
+        VDisplayHelper.UiSnapshot snap = new VDisplayHelper.UiSnapshot();
+        uia.walkNode(root, snap, new ArrayList<>(), new ArrayList<>(), 0);
+        equal(false, snap.inExistingChat);
+        equal(true, snap.startBtn == null);
+        equal(end, snap.endNode);
+    }
+
+    private static void safeTapAndHangup() throws Exception {
+        VDisplayHelper.UiSnapshot snap = slider("lower");
+        snap.closeBtn = null;
+        FakeUi ui = new FakeUi(() -> snap);
+        equal(true, VDisplayHelper.closeSlider(ui, snap));
+        equal(List.of(150), ui.tapYs);
+
+        List<Integer> actions = new ArrayList<>();
+        AtomicInteger fallback = new AtomicInteger();
+        equal(true, VDisplayHelper.dispatchTap(action -> { actions.add(action); return false; },
+                () -> true, () -> fallback.incrementAndGet() == 1));
+        equal(List.of(0), actions);
+        actions.clear();
+        equal(false, VDisplayHelper.dispatchTap(action -> { actions.add(action); return action == 0; },
+                () -> true, () -> fallback.incrementAndGet() == 1));
+        equal(List.of(0, 1, 3), actions);
+        equal(1, fallback.get());
+        actions.clear();
+        equal(false, VDisplayHelper.dispatchTap(action -> {
+            actions.add(action);
+            if (action == 0) Thread.currentThread().interrupt();
+            return true;
+        }, () -> true, () -> fallback.incrementAndGet() == 1));
+        equal(true, Thread.interrupted());
+        equal(List.of(0, 3), actions);
+        equal(1, fallback.get());
+
+        long deadline = System.nanoTime() / 1_000_000 + 1000;
+        equal(true, VDisplayHelper.confirmHangup(() -> VDisplayHelper.VoiceService.INACTIVE,
+                () -> { throw new AssertionError("already inactive"); }, () -> false, deadline));
+        AtomicInteger polls = new AtomicInteger();
+        boolean confirmed = VDisplayHelper.confirmHangup(() -> VDisplayHelper.VoiceService.ACTIVE,
+                () -> true, () -> polls.incrementAndGet() > 3, deadline);
+        equal("HANGUP_UNCONFIRMED", VDisplayHelper.hangupReason("STOP_REQUESTED", confirmed));
+        equal("HANDOFF_TO_MAIN_DISPLAY", VDisplayHelper.exitReason("HANDOFF_TO_MAIN_DISPLAY", true, false));
+    }
+
     public static void main(String[] args) throws Exception {
         labels();
         effortFlow();
         freshChat();
-        System.out.println("PASS: level parsing, ambiguous labels, slider feedback and Pro recovery, NPE, cancellation, fresh-chat isolation, keyguard");
+        accessibility();
+        safeTapAndHangup();
+        System.out.println("PASS: effort and cancellation, fresh-chat stability, display and accessibility, tap and hangup");
     }
 }
