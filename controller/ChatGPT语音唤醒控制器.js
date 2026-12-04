@@ -1079,6 +1079,7 @@ let state = {
     powerLocked: "chatgpt_session",
     delay: "0.25",
     xhighMode: "app_xhigh",
+    vdisplayActive: false,
     wakeupUid: "",
     role: "",
     logs: "",
@@ -1254,7 +1255,9 @@ function renderUi() {
         const roleName = state.role.indexOf("chatgpt") >= 0
             ? "ChatGPT"
             : (state.role.indexOf("googlequicksearchbox") >= 0 ? "Google / Gemini" : (state.role || "未读取"));
-        ui.status_subline.setText("默认助理：" + roleName + "  ·  锁屏与解锁独立分流");
+        ui.status_subline.setText(state.vdisplayActive
+            ? "锁屏极高语音通话中  ·  再次触发或点重启即可挂断"
+            : ("默认助理：" + roleName + "  ·  锁屏与解锁独立分流"));
 
         paintSceneTab("v_scene_unlocked", voiceScene === "unlocked", state.voiceUnlocked);
         paintSceneTab("v_scene_locked", voiceScene === "locked", state.voiceLocked);
@@ -1323,6 +1326,7 @@ function fetchStatusAsync(hintToast) {
                 state.powerLocked = plM ? plM[1] : (fallbackPower === "chatgpt_voice" ? "chatgpt_session" : fallbackPower);
                 state.delay = delayM ? delayM[1] : "0.25";
                 state.xhighMode = xhighM ? xhighM[1] : "app_xhigh";
+                state.vdisplayActive = /^VDISPLAY=ACTIVE\b/m.test(mainPart);
                 state.wakeupUid = uidM ? uidM[1] : "";
 
                 const logSplit = mainPart.split("--- RECENT LOG ---");

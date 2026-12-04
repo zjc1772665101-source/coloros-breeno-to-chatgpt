@@ -907,75 +907,80 @@ run_daemon() {
     LAST_WAKE_MARKER=0
 
     cleanup() {
+        trap - INT TERM EXIT
         log_msg "守护进程停止 (PID=$$)"
         rm -f "$PID_FILE"
         exit 0
     }
     trap cleanup INT TERM EXIT
 
-    logcat -b system -b main -T 1 \
-        -s ActivityTaskManager:D ActivityTaskManager:I ActivityManager:I PowerManagerService:I KEYLOG_SinglePowerKeyMonitor:V \
-        2>/dev/null | while IFS= read -r line; do
+    while true; do
+        logcat -b system -b main -T 1 \
+            -s ActivityTaskManager:D ActivityTaskManager:I ActivityManager:I PowerManagerService:I KEYLOG_SinglePowerKeyMonitor:V \
+            2>/dev/null | while IFS= read -r line; do
 
-        now="$(date +%s)"
-        matched=""
-        source_kind=""
+            now="$(date +%s)"
+            matched=""
+            source_kind=""
 
-        case "$line" in
-            *"com.oplus.ovoicemanager.wakeup"*)
-                LAST_WAKE_MARKER="$now"
-                ;;
-        esac
+            case "$line" in
+                *"com.oplus.ovoicemanager.wakeup"*)
+                    LAST_WAKE_MARKER="$now"
+                    ;;
+            esac
 
-        case "$line" in
-            *"Pkg=com.heytap.speechassist"*"LaunchedFromPackage=com.oplus.ovoicemanager.wakeup"*)
-                matched="voice_atm_theme"
-                source_kind="voice"
-                ;;
-            *"com.heytap.speechassist"*"from uid ${WAKEUP_UID} "*)
-                if [ -n "$WAKEUP_UID" ]; then
-                    matched="voice_atm_uid"
+            case "$line" in
+                *"Pkg=com.heytap.speechassist"*"LaunchedFromPackage=com.oplus.ovoicemanager.wakeup"*)
+                    matched="voice_atm_theme"
                     source_kind="voice"
-                fi
-                ;;
-            *"ACTIVATE_SPEECH_ASSIST"*"com.heytap.speechassist/.core.SpeechService"*)
-                diff_marker=$((now - LAST_WAKE_MARKER))
-                if [ "$diff_marker" -ge 0 ] && [ "$diff_marker" -le 2 ]; then
-                    matched="voice_speech_service"
-                    source_kind="voice"
-                else
-                    case "$line" in
-                        *"callingPackage: android"*)
-                            matched="power_speech_service"
-                            source_kind="power"
-                            ;;
-                    esac
-                fi
-                ;;
-            *"PowerKey:onLongPress"*|*"Detect long press KEYCODE_POWER"*)
-                matched="power_long_press"
-                source_kind="power"
-                ;;
-        esac
-
-        if [ -n "$matched" ]; then
-            diff_trig=$((now - LAST_TRIGGER_EPOCH))
-            if [ "$diff_trig" -ge "$DEBOUNCE_SEC" ] || [ "$diff_trig" -lt 0 ]; then
-                load_conf
-                resolve_route_target "$source_kind"
-                chosen_target="$RESOLVED_TARGET"
-                if [ "$chosen_target" != "off" ] && [ -n "$chosen_target" ]; then
-                    LAST_TRIGGER_EPOCH="$now"
-                    route_tag="$matched"
-                    if [ "$ROUTE_SCREEN_STATE" != "any" ]; then
-                        route_tag="${matched}:${ROUTE_SCREEN_STATE}"
+                    ;;
+                *"com.heytap.speechassist"*"from uid ${WAKEUP_UID} "*)
+                    if [ -n "$WAKEUP_UID" ]; then
+                        matched="voice_atm_uid"
+                        source_kind="voice"
                     fi
-                    trigger_handoff "$route_tag" "$chosen_target"
-                    # 转发完成后刷新防抖基准，防止同一次唤醒的次级 logcat 延迟 2 秒造成二次误触发
-                    LAST_TRIGGER_EPOCH="$(date +%s)"
+                    ;;
+                *"ACTIVATE_SPEECH_ASSIST"*"com.heytap.speechassist/.core.SpeechService"*)
+                    diff_marker=$((now - LAST_WAKE_MARKER))
+                    if [ "$diff_marker" -ge 0 ] && [ "$diff_marker" -le 2 ]; then
+                        matched="voice_speech_service"
+                        source_kind="voice"
+                    else
+                        case "$line" in
+                            *"callingPackage: android"*)
+                                matched="power_speech_service"
+                                source_kind="power"
+                                ;;
+                        esac
+                    fi
+                    ;;
+                *"PowerKey:onLongPress"*|*"Detect long press KEYCODE_POWER"*)
+                    matched="power_long_press"
+                    source_kind="power"
+                    ;;
+            esac
+
+            if [ -n "$matched" ]; then
+                diff_trig=$((now - LAST_TRIGGER_EPOCH))
+                if [ "$diff_trig" -ge "$DEBOUNCE_SEC" ] || [ "$diff_trig" -lt 0 ]; then
+                    load_conf
+                    resolve_route_target "$source_kind"
+                    chosen_target="$RESOLVED_TARGET"
+                    if [ "$chosen_target" != "off" ] && [ -n "$chosen_target" ]; then
+                        LAST_TRIGGER_EPOCH="$now"
+                        route_tag="$matched"
+                        if [ "$ROUTE_SCREEN_STATE" != "any" ]; then
+                            route_tag="${matched}:${ROUTE_SCREEN_STATE}"
+                        fi
+                        trigger_handoff "$route_tag" "$chosen_target"
+                        # 转发完成后刷新防抖基准，防止同一次唤醒的次级 logcat 延迟 2 秒造成二次误触发
+                        LAST_TRIGGER_EPOCH="$(date +%s)"
+                    fi
                 fi
             fi
-        fi
+        done
+        log_msg "logcat 监听断开，1 秒后自动重连"
+        sleep 1
     done
 }
 
@@ -1018,6 +1023,11 @@ show_status() {
     fi
     echo "ROUTES voice_unlocked=$VOICE_UNLOCKED_TARGET voice_locked=$VOICE_LOCKED_TARGET power_unlocked=$POWER_UNLOCKED_TARGET power_locked=$POWER_LOCKED_TARGET"
     echo "VOICE_XHIGH_MODE=$VOICE_XHIGH_MODE"
+    if vdisplay_is_running; then
+        echo "VDISPLAY=ACTIVE pid=$(cat "$VDISPLAY_PID_FILE" 2>/dev/null) display=$(cat "$VDISPLAY_ID_FILE" 2>/dev/null)"
+    else
+        echo "VDISPLAY=IDLE"
+    fi
     echo "WAKEUP_UID=$(get_wakeup_uid)"
     echo "--- RECENT LOG ---"
     tail -n 12 "$LOG_FILE" 2>/dev/null || echo "(no logs yet)"
@@ -1029,6 +1039,10 @@ case "${1:-status}" in
     _daemon) run_daemon ;;
     start)   start_daemon ;;
     stop)    stop_daemon ;;
+    stop-vdisplay)
+        stop_vdisplay
+        echo "VDISPLAY_STOPPED"
+        ;;
     restart) start_daemon ;;
     status)  show_status ;;
     test-xhigh)

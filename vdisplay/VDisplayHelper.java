@@ -69,6 +69,7 @@ public class VDisplayHelper {
         Box endBtn;
         String sliderLabelLevel = "";
         int chatGptNodeCount = 0;
+        boolean inExistingChat = false;
     }
 
     static final class UiaSession {
@@ -224,6 +225,10 @@ public class VDisplayHelper {
                                 snap.closeBtn = box;
                             } else if (dl.equals("结束") || dl.equals("end") || dl.equals("end voice") || dl.equals("end voice mode")) {
                                 snap.endBtn = box;
+                            } else if (dl.equals("编辑菜单") || dl.equals("edit menu")
+                                    || dl.equals("朗读") || dl.equals("read aloud")
+                                    || dl.equals("分享") || dl.equals("share")) {
+                                snap.inExistingChat = true;
                             }
                             if (isSliderLabelText(tl)) {
                                 labelBoxes.add(box);
@@ -310,11 +315,25 @@ public class VDisplayHelper {
         return f.get(dmg);
     }
 
+    private static Object sCachedPm;
+    private static Object sCachedWm;
+
     private static Object getIPowerManager() throws Exception {
+        if (sCachedPm != null) return sCachedPm;
         Class<?> smCls = Class.forName("android.os.ServiceManager");
         Object binder = smCls.getMethod("getService", String.class).invoke(null, "power");
         Class<?> stubCls = Class.forName("android.os.IPowerManager$Stub");
-        return stubCls.getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, binder);
+        sCachedPm = stubCls.getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, binder);
+        return sCachedPm;
+    }
+
+    private static Object getIWindowManager() throws Exception {
+        if (sCachedWm != null) return sCachedWm;
+        Class<?> smCls = Class.forName("android.os.ServiceManager");
+        Object binder = smCls.getMethod("getService", String.class).invoke(null, "window");
+        Class<?> stubCls = Class.forName("android.view.IWindowManager$Stub");
+        sCachedWm = stubCls.getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, binder);
+        return sCachedWm;
     }
 
     private static Object createCallback() throws Exception {
@@ -463,6 +482,14 @@ public class VDisplayHelper {
     }
 
     private static boolean isMainScreenUnlocked() {
+        try {
+            Object pm = getIPowerManager();
+            Object wm = getIWindowManager();
+            boolean interactive = (Boolean) pm.getClass().getMethod("isInteractive").invoke(pm);
+            if (!interactive) return false;
+            boolean keyguardLocked = (Boolean) wm.getClass().getMethod("isKeyguardLocked").invoke(wm);
+            return !keyguardLocked;
+        } catch (Throwable ignored) {}
         String p = execOut("dumpsys", "-t", "1", "power");
         if (!p.contains("mWakefulness=Awake") || p.contains("Display Power: state=OFF") || p.contains("Display Power: state=DOZE")) {
             return false;
@@ -501,7 +528,7 @@ public class VDisplayHelper {
     private static boolean safeTap(int displayId, Object pm, float x, float y) {
         if (sStopRequested) return false;
         if (displayId == 0) {
-            if (!isMainScreenUnlocked() || !isChatGptFocused(0)) return false;
+            if (!isMainScreenUnlocked()) return false;
         } else {
             wakeVirtualDisplay(pm, displayId);
         }
@@ -634,7 +661,8 @@ public class VDisplayHelper {
                     "-a", "android.intent.action.VIEW", "-d", NEW_CHAT_URL, CHATGPT_PKG);
         }
 
-        long deadline = System.currentTimeMillis() + timeoutMs;
+        long startMs = System.currentTimeMillis();
+        long deadline = startMs + timeoutMs;
         boolean clickedNewChat = false;
         boolean clickedStart = false;
         long lastStartTapMs = 0;
@@ -645,29 +673,36 @@ public class VDisplayHelper {
             if (snap.effortBtn != null || snap.sliderBar != null) {
                 return true;
             }
-            // 万一仍停留在历史会话页（可见「新聊天」按钮），先点一次新建空白会话
-            if (!clickedNewChat && snap.newChatBtn != null) {
-                log("TAP_NEW_CHAT display=" + displayId + " pt=(" + snap.newChatBtn.cx() + "," + snap.newChatBtn.cy() + ")");
-                if (safeTap(displayId, pm, snap.newChatBtn.cx(), snap.newChatBtn.cy())) {
-                    clickedNewChat = true;
-                    Thread.sleep(220);
-                    continue;
+            // 防串旧上下文：若刚发完 https://chatgpt.com/ 仍停留在旧会话页面（可见编辑菜单/朗读/分享），
+            // 在前 1.8s 内耐心等跳转完成，绝不抢点旧会话里的语音按钮
+            long elapsed = System.currentTimeMillis() - startMs;
+            if (snap.inExistingChat && elapsed < 1800L) {
+                if (!clickedNewChat && snap.newChatBtn != null && elapsed >= 600L) {
+                    log("TAP_NEW_CHAT display=" + displayId + " pt=(" + snap.newChatBtn.cx() + "," + snap.newChatBtn.cy() + ")");
+                    if (safeTap(displayId, pm, snap.newChatBtn.cx(), snap.newChatBtn.cy())) {
+                        clickedNewChat = true;
+                        Thread.sleep(200);
+                        continue;
+                    }
                 }
+                Thread.sleep(110);
+                continue;
             }
             // 精准点击实时定位到的「开始语音对话」按钮（无论它在 952 还是 1114！）
             if (snap.startBtn != null) {
                 long now = System.currentTimeMillis();
-                if (!clickedStart || (now - lastStartTapMs >= 1600L)) {
-                    log("TAP_START_VOICE display=" + displayId + " pt=(" + snap.startBtn.cx() + "," + snap.startBtn.cy() + ")");
+                if (!clickedStart || (now - lastStartTapMs >= 1500L)) {
+                    log("TAP_START_VOICE display=" + displayId + " pt=(" + snap.startBtn.cx() + "," + snap.startBtn.cy() + ")"
+                            + (snap.inExistingChat ? " (fallback_old)" : " (fresh)"));
                     if (safeTap(displayId, pm, snap.startBtn.cx(), snap.startBtn.cy())) {
                         clickedStart = true;
                         lastStartTapMs = now;
-                        Thread.sleep(260);
+                        Thread.sleep(220);
                         continue;
                     }
                 }
             }
-            Thread.sleep(130);
+            Thread.sleep(110);
         }
         return false;
     }
@@ -760,13 +795,20 @@ public class VDisplayHelper {
             }
             log("VOICE_ACTIVE=" + active);
 
+            // 记录实时读到的「结束」按钮精准坐标（供挂断时精准点击；回退 876‰, 869‰ = 1086,2408）
+            int endX = Math.round(w * 0.876f);
+            int endY = Math.round(h * 0.869f);
+            UiSnapshot endSnap = uia.snapshot(vid);
+            if (endSnap.endBtn != null && endSnap.endBtn.valid()) {
+                endX = endSnap.endBtn.cx();
+                endY = endSnap.endBtn.cy();
+                log("RECORDED_END_BTN pt=(" + endX + "," + endY + ")");
+            }
+
             if (testOnly) {
                 // 自测模式：立刻优雅点「结束」挂断并退出
-                UiSnapshot endSnap = uia.snapshot(vid);
-                if (endSnap.endBtn != null) {
-                    safeTap(vid, pm, endSnap.endBtn.cx(), endSnap.endBtn.cy());
-                    Thread.sleep(350);
-                }
+                safeTap(vid, pm, endX, endY);
+                Thread.sleep(350);
                 if (isVoiceServiceActive()) {
                     execOut("am", "stopservice", CHATGPT_PKG + "/com.openai.voice.webrtc.VoiceModeForegroundService");
                 }
@@ -778,7 +820,7 @@ public class VDisplayHelper {
                 return 1;
             }
 
-            // 语音通话建立后，释放 UiAutomation 连接减少常驻开销；挂断时直接停通话并销毁虚拟屏
+            // 语音通话建立后，释放 UiAutomation 连接减少常驻开销；挂断或用户回主屏接管时自动销毁虚拟屏
             uia.close();
             uia = null;
             cleanupRef[3] = null;
@@ -788,12 +830,17 @@ public class VDisplayHelper {
                 if (stopMarker.exists()) {
                     log("STOP_SIGNAL_RECEIVED");
                     wakeVirtualDisplay(pm, vid);
-                    injectTap(vid, Math.round(w * 0.876f), Math.round(h * 0.889f));
-                    Thread.sleep(350);
+                    injectTap(vid, (float) endX, (float) endY);
+                    Thread.sleep(400);
                     if (isVoiceServiceActive()) {
                         execOut("am", "stopservice", CHATGPT_PKG + "/com.openai.voice.webrtc.VoiceModeForegroundService");
                     }
                     stopMarker.delete();
+                    break;
+                }
+                // 若用户已解锁并在主屏打开了 ChatGPT 接管对话，自动静默退让并释放空虚拟屏（不打断主屏通话！）
+                if (isMainScreenUnlocked() && isChatGptFocused(0)) {
+                    log("HANDOFF_TO_MAIN_DISPLAY");
                     break;
                 }
                 if (isVoiceServiceActive()) {
