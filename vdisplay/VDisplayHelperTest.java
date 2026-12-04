@@ -282,16 +282,16 @@ public class VDisplayHelperTest {
         equal("HANDOFF_TO_MAIN_DISPLAY", VDisplayHelper.exitReason("HANDOFF_TO_MAIN_DISPLAY", true, false));
     }
 
-    private static void daemonHelpers() {
-        // 主屏精确 1/2 同 dp 分辨率计算
+    private static void daemonHelpers() throws Exception {
+        // 主屏精确 ~3/8 同 dp 分辨率计算（含安全下限 460px / 200dpi）
         int[] spec = VDisplayHelper.computeHalfDisplaySpec(1240, 2772, 560);
-        equal(620, spec[0]);
-        equal(1386, spec[1]);
-        equal(280, spec[2]);
+        equal(464, spec[0]);
+        equal(1040, spec[1]);
+        equal(210, spec[2]);
         int[] oddSpec = VDisplayHelper.computeHalfDisplaySpec(1081, 2401, 420);
-        equal(540, oddSpec[0]);
-        equal(1200, oddSpec[1]);
-        equal(210, oddSpec[2]);
+        equal(514, oddSpec[0]);
+        equal(1142, oddSpec[1]);
+        equal(200, oddSpec[2]);
         int[] fallbackSpec = VDisplayHelper.computeHalfDisplaySpec(0, 0, 0);
         equal(720, fallbackSpec[0]);
         equal(1600, fallbackSpec[1]);
@@ -321,13 +321,20 @@ public class VDisplayHelperTest {
         equal(0.25, legacy.handoffDelay);
         equal("app_xhigh", legacy.voiceXhighMode);
 
-        // LogMatcher 匹配与防伪造 UID / 跨年游标
+        // LogMatcher 匹配与防伪造 UID / 跨年游标 / 息屏 WakeupService 提前抢跑
         VDisplayHelper.LogMatcher matcher = new VDisplayHelper.LogMatcher("10075", "12-31 23:59:59.500");
         equal(true, matcher.match("12-31 23:59:59.400 1000 1 1 D ActivityTaskManager: Pkg=com.heytap.speechassist LaunchedFromPackage=com.oplus.ovoicemanager.wakeup", 10) == null);
         equal(true, matcher.match("01-01 00:00:00.100 10458 1 1 D ActivityTaskManager: Pkg=com.heytap.speechassist LaunchedFromPackage=com.oplus.ovoicemanager.wakeup", 11) == null);
         VDisplayHelper.LogMatch m1 = matcher.match("01-01 00:00:00.200 1000 1 1 D ActivityTaskManager: Pkg=com.heytap.speechassist LaunchedFromPackage=com.oplus.ovoicemanager.wakeup", 12);
         equal("voice_atm_theme", m1.reason);
         equal("voice", m1.sourceKind);
+
+        // 息屏 PowerManagerService WakeupService 抢跑规则（严格校验 sender=1000 + uid=10075）
+        equal(true, matcher.match("01-01 00:00:02.000 10458 1 1 I PowerManagerService: Waking up from Dozing (uid=10075, reason=WAKE_REASON_APPLICATION, details=WakeupService:)...", 15) == null);
+        equal(true, matcher.match("01-01 00:00:02.100 1000 1 1 I PowerManagerService: Waking up from Dozing (uid=99999, reason=WAKE_REASON_APPLICATION, details=WakeupService:)...", 16) == null);
+        VDisplayHelper.LogMatch m0 = matcher.match("01-01 00:00:02.200 1000 1 1 I PowerManagerService: Waking up from Dozing (uid=10075, reason=WAKE_REASON_APPLICATION, details=WakeupService:)...", 17);
+        equal("voice_pms_wakeup", m0.reason);
+        equal("voice", m0.sourceKind);
 
         // wakeup 标记 + SpeechService
         equal(true, matcher.match("01-01 00:00:05.000 10075 1 1 I ActivityManager: wake com.oplus.ovoicemanager.wakeup", 20) == null);
@@ -342,6 +349,20 @@ public class VDisplayHelperTest {
         VDisplayHelper.LogMatch m4 = matcher.match("01-01 00:00:10.500 1000 1 1 I ActivityManager: ACTIVATE_SPEECH_ASSIST com.heytap.speechassist/.core.SpeechService callingPackage: android", 31);
         equal("power_speech_service", m4.reason);
         equal("power", m4.sourceKind);
+
+        // beforeTapStart 与 stepTimesOut 契约验证（确保点击语音前同步等待异步杀小布完成）
+        AtomicInteger breenoWaited = new AtomicInteger();
+        long[] steps = new long[3];
+        FakeUi freshCb = new FakeUi(() -> home(false, false));
+        freshCb.onTap = (x, y) -> {
+            if (x == START.cx()) {
+                equal(1, breenoWaited.get());
+                freshCb.current = () -> effort("xhigh");
+            }
+        };
+        equal(true, VDisplayHelper.enterFreshChatVoice(freshCb, 4000, () -> {}, breenoWaited::incrementAndGet, steps));
+        equal(1, breenoWaited.get());
+        equal(true, steps[1] >= 180 && steps[2] >= steps[1]);
     }
 
     public static void main(String[] args) throws Exception {

@@ -300,11 +300,16 @@ stop_vdisplay() {
     fi
     stopped_vpid=$vpid stopped_display=${vdisplay:-0} stopped_started=$vstarted
     if is_helper_process "$stopped_vpid" daemon; then
-        ctrl_res=$(daemon_ctrl STOP_VDISPLAY) || ctrl_res=
+        ctrl_rc=0
+        ctrl_res=$(daemon_ctrl STOP_VDISPLAY) || ctrl_rc=$?
         case "$ctrl_res" in
             VDISPLAY_STOPPED|VDISPLAY_IDLE) vdisplay_stop_result=$ctrl_res; return 0 ;;
             VDISPLAY_STOP_UNCONFIRMED) echo VDISPLAY_STOP_UNCONFIRMED >&2; return 1 ;;
         esac
+        if [ "$ctrl_rc" -eq 1 ]; then
+            echo VDISPLAY_STOP_UNCONFIRMED >&2
+            return 1
+        fi
         atomic_write "$VDISPLAY_STOP_FILE" "$stopped_vpid" || return 1
         ticks=44
         while [ "$ticks" -gt 0 ]; do
@@ -628,8 +633,11 @@ start_daemon() {
         attempt=0
         while [ "$attempt" -lt 30 ]; do
             if is_running && [ "$daemon_pid" = "$started_daemon" ]; then
-                echo "STARTED (pid=$daemon_pid, voice=$VOICE_UNLOCKED_TARGET, power=$POWER_UNLOCKED_TARGET)"
-                return 0
+                ping_out=$(daemon_ctrl PING) || ping_out=
+                if [ "$ping_out" = "PONG pid=$started_daemon" ]; then
+                    echo "STARTED (pid=$daemon_pid, voice=$VOICE_UNLOCKED_TARGET, power=$POWER_UNLOCKED_TARGET)"
+                    return 0
+                fi
             fi
             kill -0 "$started_daemon" 2>/dev/null || break
             sleep 0.1
@@ -721,9 +729,15 @@ manual_test() {
         *) test_target=$(normalize_target "$1" "$VOICE_UNLOCKED_TARGET") ;;
     esac
     if [ "$test_target" != off ] && is_running && is_helper_process "$daemon_pid" daemon; then
-        if daemon_ctrl TEST "$test_target" >/dev/null; then
+        ctrl_rc=0
+        daemon_ctrl TEST "$test_target" >/dev/null || ctrl_rc=$?
+        if [ "$ctrl_rc" -eq 0 ]; then
             echo "TEST_DONE (target=$test_target mode=$VOICE_XHIGH_MODE)"
             return 0
+        fi
+        # rc=1 表示常驻引擎已受理该命令但业务失败或回执超时，严禁二次重复派发！仅 rc=2（未连上控制口）允许回退。
+        if [ "$ctrl_rc" -ne 2 ]; then
+            return 1
         fi
     fi
     trigger_handoff manual_test "$test_target" && echo "TEST_DONE (target=$test_target mode=$VOICE_XHIGH_MODE)"
