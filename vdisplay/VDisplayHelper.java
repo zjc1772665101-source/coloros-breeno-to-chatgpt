@@ -35,6 +35,7 @@ public class VDisplayHelper {
     private static final int FLAG_OWN_FOCUS = 16384;
     private static final int FLAG_STEAL_TOP_FOCUS_DISABLED = 65536;
 
+    private static final int PARTIAL_WAKE_LOCK = 1;
     private static final int SOURCE_TOUCHSCREEN = 0x00001002;
     private static final int ACTION_DOWN = 0;
     private static final int ACTION_UP = 1;
@@ -491,6 +492,40 @@ public class VDisplayHelper {
         try {
             idm.getClass().getMethod("releaseVirtualDisplay",
                     Class.forName("android.hardware.display.IVirtualDisplayCallback")).invoke(idm, cb);
+        } catch (Throwable ignored) {}
+    }
+
+    private static Object acquirePartialWakeLock(Object pm) {
+        if (pm == null) return null;
+        try {
+            Object token = Class.forName("android.os.Binder").getConstructor().newInstance();
+            for (Method m : pm.getClass().getMethods()) {
+                if (!"acquireWakeLock".equals(m.getName())) continue;
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt.length < 4 || pt[1] != int.class || pt[2] != String.class || pt[3] != String.class) continue;
+                Object[] params = new Object[pt.length];
+                params[0] = token;
+                params[1] = PARTIAL_WAKE_LOCK;
+                params[2] = "breeno2chatgpt:vscreen";
+                params[3] = "com.android.shell";
+                for (int i = 4; i < pt.length; i++) {
+                    if (pt[i] == int.class) params[i] = 0;
+                    else if (pt[i] == boolean.class) params[i] = false;
+                }
+                m.invoke(pm, params);
+                return token;
+            }
+        } catch (Exception e) {
+            log("WAKELOCK_ACQUIRE_FAILED: " + e);
+        }
+        return null;
+    }
+
+    private static void releasePartialWakeLock(Object pm, Object token) {
+        if (pm == null || token == null) return;
+        try {
+            pm.getClass().getMethod("releaseWakeLock", Class.forName("android.os.IBinder"), int.class)
+                    .invoke(pm, token, 0);
         } catch (Throwable ignored) {}
     }
 
@@ -1140,7 +1175,7 @@ public class VDisplayHelper {
         final long started;
         final AtomicBoolean cleaned = new AtomicBoolean();
         final CountDownLatch finished = new CountDownLatch(1);
-        Object dm, callback, power, reader, imageThread;
+        Object dm, callback, power, wakeLock, reader, imageThread;
         UiaSession uia;
         int display = -1;
         volatile boolean mayOwnVoice;
@@ -1175,9 +1210,11 @@ public class VDisplayHelper {
         synchronized void open(int w, int h, int dpi) throws Exception {
             if (stopped()) return;
             reason = "INITIALIZING";
+            // 先接过 CPU PARTIAL_WAKE_LOCK 再发布 STARTING，通知 Shell 可立即停小布且不触发休眠。
+            power = getIPowerManager();
+            wakeLock = acquirePartialWakeLock(power);
             publish("STARTING");
             dm = getIDisplayManager();
-            power = getIPowerManager();
             callback = createCallback();
             reader = createImageReader(w, h);
             Class<?> ht = Class.forName("android.os.HandlerThread");
@@ -1212,6 +1249,8 @@ public class VDisplayHelper {
             publish("ACTIVE");
             uia.close();
             uia = null;
+            releasePartialWakeLock(power, wakeLock);
+            wakeLock = null;
             return true;
         }
 
@@ -1262,6 +1301,8 @@ public class VDisplayHelper {
                     try { imageThread.getClass().getMethod("quitSafely").invoke(imageThread); }
                     catch (Exception e) { log("IMAGE_THREAD_CLOSE_FAILED: " + e); }
                 }
+                releasePartialWakeLock(power, wakeLock);
+                wakeLock = null;
                 publishCleanup("ENDED");
                 log("RELEASED reason=" + reason);
             }

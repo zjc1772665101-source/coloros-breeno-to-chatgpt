@@ -341,13 +341,13 @@ launch_chatgpt_vscreen() {
         </dev/null >"$STATE_DIR/vdisplay.log" 2>&1 8>&- 9>&- &
     started_pid=$!
     attempt=0
-    while [ "$attempt" -lt 30 ]; do
+    while [ "$attempt" -lt 60 ]; do
         if read_vdisplay_state && [ "$vpid" = "$started_pid" ]; then
             [ "$vstate" != ENDED ]
             return
         fi
         kill -0 "$started_pid" 2>/dev/null || break
-        sleep 0.1
+        sleep 0.05
         attempt=$((attempt + 1))
     done
     # $! 是这一轮尚未完成握手的子进程。
@@ -392,13 +392,11 @@ trigger_handoff() {
 do_handoff() {
     log_msg "命中 [$1] -> 停止小布并拉起 $2 (delay=${HANDOFF_DELAY}s)"
     if [ "$2" = chatgpt_vscreen ] && ! vdisplay_is_running; then
-        # 启动新虚拟屏时，并行停止小布与冷启 JVM，并在返回前回收停止结果。
-        timeout -k 0.5 5 am force-stop com.heytap.speechassist >/dev/null 2>&1 8>&- 9>&- &
-        stop_breeno_pid=$!
+        # 先借小布的 WakeLock 满血拉起 VDisplayHelper，待其拿到 PARTIAL_WAKE_LOCK 握手后再停小布，避免息屏休眠真空。
         launch_rc=0
         launch_target "$2" || launch_rc=$?
         stop_rc=0
-        wait "$stop_breeno_pid" || stop_rc=$?
+        timeout -k 0.5 5 am force-stop com.heytap.speechassist >/dev/null 2>&1 || stop_rc=$?
         if [ "$launch_rc" -ne 0 ] || [ "$stop_rc" -ne 0 ]; then
             log_msg "转发失败 ($2)"
             return 1
