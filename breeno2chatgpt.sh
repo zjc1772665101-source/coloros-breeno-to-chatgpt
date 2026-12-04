@@ -127,13 +127,17 @@ is_helper_process() {
     esac
 }
 
+is_daemon_process() {
+    is_script_process "$1" _daemon || is_helper_process "$1" daemon
+}
+
 remove_owned_pid() {
     if [ "$(cat "$1" 2>/dev/null)" = "$2" ]; then rm -f "$1"; fi
 }
 
 is_running() {
     daemon_pid=$(cat "$PID_FILE" 2>/dev/null)
-    is_script_process "$daemon_pid" _daemon
+    is_daemon_process "$daemon_pid"
 }
 
 stop_process() {
@@ -217,6 +221,15 @@ helper_available() {
     [ -f "$VDISPLAY_DEX" ] && command -v app_process64 >/dev/null 2>&1
 }
 
+daemon_dex_ready() {
+    [ -s "$VDISPLAY_DEX" ] && command -v app_process64 >/dev/null 2>&1
+}
+
+daemon_ctrl() {
+    daemon_dex_ready || return 1
+    timeout -k 0.5 8 env CLASSPATH="$VDISPLAY_DEX" app_process64 /system/bin VDisplayHelper ctrl "$@" 2>/dev/null
+}
+
 stop_xhigh_worker() {
     worker_pid=$(cat "$XHIGH_PID_FILE" 2>/dev/null)
     stop_process is_script_process "$worker_pid" _xhigh 25 || return 1
@@ -262,7 +275,8 @@ read_vdisplay_state() {
 }
 
 vdisplay_is_running() {
-    read_vdisplay_state && [ "$vstate" != ENDED ] && is_helper_process "$vpid" vscreen
+    read_vdisplay_state && [ "$vstate" != ENDED ] &&
+        { is_helper_process "$vpid" vscreen || is_helper_process "$vpid" daemon; }
 }
 
 vdisplay_in_grace_period() {
@@ -285,6 +299,27 @@ stop_vdisplay() {
         return 1
     fi
     stopped_vpid=$vpid stopped_display=${vdisplay:-0} stopped_started=$vstarted
+    if is_helper_process "$stopped_vpid" daemon; then
+        ctrl_res=$(daemon_ctrl STOP_VDISPLAY) || ctrl_res=
+        case "$ctrl_res" in
+            VDISPLAY_STOPPED|VDISPLAY_IDLE) vdisplay_stop_result=$ctrl_res; return 0 ;;
+            VDISPLAY_STOP_UNCONFIRMED) echo VDISPLAY_STOP_UNCONFIRMED >&2; return 1 ;;
+        esac
+        atomic_write "$VDISPLAY_STOP_FILE" "$stopped_vpid" || return 1
+        ticks=44
+        while [ "$ticks" -gt 0 ]; do
+            if ! read_vdisplay_state || [ "$vstate" = ENDED ]; then break; fi
+            sleep 0.15
+            ticks=$((ticks - 1))
+        done
+        if read_vdisplay_state && [ "$vpid:$vstate" = "$stopped_vpid:ENDED" ] && [ "$vreason" != HANGUP_UNCONFIRMED ]; then
+            vdisplay_stop_result=VDISPLAY_STOPPED
+            return 0
+        fi
+        log_msg "未确认常驻热引擎虚拟屏语音已挂断（${vreason:-无结束回执}）"
+        echo "VDISPLAY_STOP_UNCONFIRMED" >&2
+        return 1
+    fi
     atomic_write "$VDISPLAY_STOP_FILE" "$vpid" || return 1
     ticks=44
     while [ "$ticks" -gt 0 ] && is_helper_process "$vpid" vscreen; do
@@ -335,9 +370,9 @@ launch_chatgpt_vscreen() {
     vmode=$VOICE_XHIGH_MODE
     [ "$vmode" = voice_xhigh ] || vmode=app_xhigh
     atomic_write "$VDISPLAY_STOP_FILE" "" || return 1
-    log_msg "启动虚拟屏（720x1600@320, $vmode）"
+    log_msg "启动虚拟屏（auto, $vmode）"
     CLASSPATH=$VDISPLAY_DEX nohup app_process64 /system/bin VDisplayHelper vscreen "$vmode" \
-        720 1600 320 "$VDISPLAY_STATE_FILE" "$VDISPLAY_STOP_FILE" \
+        0 0 0 "$VDISPLAY_STATE_FILE" "$VDISPLAY_STOP_FILE" \
         </dev/null >"$STATE_DIR/vdisplay.log" 2>&1 8>&- 9>&- &
     started_pid=$!
     attempt=0
@@ -568,9 +603,14 @@ stop_daemon() {
 stop_daemon_and_sessions() {
     is_running && was_running=1 || was_running=0
     if [ "$was_running" = 1 ]; then
-        kill_daemon_children "$daemon_pid"
-        kill "$daemon_pid" 2>/dev/null || :
-        stop_process is_script_process "$daemon_pid" _daemon 20 term_sent || return 1
+        if is_helper_process "$daemon_pid" daemon; then
+            daemon_ctrl SHUTDOWN >/dev/null || :
+            stop_process is_daemon_process "$daemon_pid" daemon 30 || return 1
+        else
+            kill_daemon_children "$daemon_pid"
+            kill "$daemon_pid" 2>/dev/null || :
+            stop_process is_script_process "$daemon_pid" _daemon 20 term_sent || return 1
+        fi
     fi
     remove_owned_pid "$PID_FILE" "$daemon_pid"
     stop_sessions || return 1
@@ -579,6 +619,26 @@ stop_daemon_and_sessions() {
 
 start_daemon() {
     stop_daemon >/dev/null || return 1
+    if daemon_dex_ready; then
+        wakeup_uid=$(get_wakeup_uid)
+        CLASSPATH=$VDISPLAY_DEX nohup app_process64 /system/bin VDisplayHelper daemon \
+            "$CONF_FILE" "$LOG_FILE" "$PID_FILE" "$STATE_DIR" "$wakeup_uid" \
+            </dev/null >"$STATE_DIR/daemon.log" 2>&1 8>&- 9>&- &
+        started_daemon=$!
+        attempt=0
+        while [ "$attempt" -lt 30 ]; do
+            if is_running && [ "$daemon_pid" = "$started_daemon" ]; then
+                echo "STARTED (pid=$daemon_pid, voice=$VOICE_UNLOCKED_TARGET, power=$POWER_UNLOCKED_TARGET)"
+                return 0
+            fi
+            kill -0 "$started_daemon" 2>/dev/null || break
+            sleep 0.1
+            attempt=$((attempt + 1))
+        done
+        kill "$started_daemon" 2>/dev/null || :
+        stop_process is_helper_process "$started_daemon" daemon 20 || :
+        log_msg "常驻热引擎启动超时，自动回退 Shell 守护"
+    fi
     nohup sh "$SCRIPT_PATH" _daemon </dev/null >/dev/null 2>&1 8>&- 9>&- &
     started_daemon=$!
     for attempt in 1 2 3 4 5 6 7 8 9 10; do
@@ -660,6 +720,12 @@ manual_test() {
         voice:|power:) resolve_route_target "$1"; test_target=$RESOLVED_TARGET ;;
         *) test_target=$(normalize_target "$1" "$VOICE_UNLOCKED_TARGET") ;;
     esac
+    if [ "$test_target" != off ] && is_running && is_helper_process "$daemon_pid" daemon; then
+        if daemon_ctrl TEST "$test_target" >/dev/null; then
+            echo "TEST_DONE (target=$test_target mode=$VOICE_XHIGH_MODE)"
+            return 0
+        fi
+    fi
     trigger_handoff manual_test "$test_target" && echo "TEST_DONE (target=$test_target mode=$VOICE_XHIGH_MODE)"
 }
 

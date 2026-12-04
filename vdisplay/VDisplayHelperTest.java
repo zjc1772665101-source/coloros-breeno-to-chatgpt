@@ -282,12 +282,75 @@ public class VDisplayHelperTest {
         equal("HANDOFF_TO_MAIN_DISPLAY", VDisplayHelper.exitReason("HANDOFF_TO_MAIN_DISPLAY", true, false));
     }
 
+    private static void daemonHelpers() {
+        // 主屏精确 1/2 同 dp 分辨率计算
+        int[] spec = VDisplayHelper.computeHalfDisplaySpec(1240, 2772, 560);
+        equal(620, spec[0]);
+        equal(1386, spec[1]);
+        equal(280, spec[2]);
+        int[] oddSpec = VDisplayHelper.computeHalfDisplaySpec(1081, 2401, 420);
+        equal(540, oddSpec[0]);
+        equal(1200, oddSpec[1]);
+        equal(210, oddSpec[2]);
+        int[] fallbackSpec = VDisplayHelper.computeHalfDisplaySpec(0, 0, 0);
+        equal(720, fallbackSpec[0]);
+        equal(1600, fallbackSpec[1]);
+        equal(320, fallbackSpec[2]);
+
+        // 配置解析（引号、旧字段迁移、非法值兜底）
+        VDisplayHelper.RouteConfig cfg = VDisplayHelper.RouteConfig.parse(
+                "VOICE_UNLOCKED_TARGET=\"chatgpt_vscreen\"\n"
+                        + "VOICE_LOCKED_TARGET='chatgpt_vscreen'\n"
+                        + "POWER_UNLOCKED_TARGET=gemini\n"
+                        + "POWER_LOCKED_TARGET=chatgpt_session\n"
+                        + "HANDOFF_DELAY=\"0.25\"\n"
+                        + "VOICE_XHIGH_MODE=\"app_xhigh\"\n");
+        equal("chatgpt_vscreen", cfg.voiceUnlocked);
+        equal("chatgpt_vscreen", cfg.voiceLocked);
+        equal("gemini_session", cfg.powerUnlocked);
+        equal("chatgpt_session", cfg.powerLocked);
+        equal(0.25, cfg.handoffDelay);
+        equal("app_xhigh", cfg.voiceXhighMode);
+
+        VDisplayHelper.RouteConfig legacy = VDisplayHelper.RouteConfig.parse(
+                "LAUNCH_MODE=chatgpt_voice\nINTERCEPT_POWER_LONG_PRESS=0\nHANDOFF_DELAY=9.99\nVOICE_XHIGH_MODE=bad\n");
+        equal("chatgpt_voice", legacy.voiceUnlocked);
+        equal("chatgpt_session", legacy.voiceLocked);
+        equal("off", legacy.powerUnlocked);
+        equal("off", legacy.powerLocked);
+        equal(0.25, legacy.handoffDelay);
+        equal("app_xhigh", legacy.voiceXhighMode);
+
+        // LogMatcher 匹配与防伪造 UID / 跨年游标
+        VDisplayHelper.LogMatcher matcher = new VDisplayHelper.LogMatcher("10075", "12-31 23:59:59.500");
+        equal(true, matcher.match("12-31 23:59:59.400 1000 1 1 D ActivityTaskManager: Pkg=com.heytap.speechassist LaunchedFromPackage=com.oplus.ovoicemanager.wakeup", 10) == null);
+        equal(true, matcher.match("01-01 00:00:00.100 10458 1 1 D ActivityTaskManager: Pkg=com.heytap.speechassist LaunchedFromPackage=com.oplus.ovoicemanager.wakeup", 11) == null);
+        VDisplayHelper.LogMatch m1 = matcher.match("01-01 00:00:00.200 1000 1 1 D ActivityTaskManager: Pkg=com.heytap.speechassist LaunchedFromPackage=com.oplus.ovoicemanager.wakeup", 12);
+        equal("voice_atm_theme", m1.reason);
+        equal("voice", m1.sourceKind);
+
+        // wakeup 标记 + SpeechService
+        equal(true, matcher.match("01-01 00:00:05.000 10075 1 1 I ActivityManager: wake com.oplus.ovoicemanager.wakeup", 20) == null);
+        VDisplayHelper.LogMatch m2 = matcher.match("01-01 00:00:05.500 system 1 1 I ActivityManager: ACTIVATE_SPEECH_ASSIST com.heytap.speechassist/.core.SpeechService callingPackage: com.heytap.speechassist", 21);
+        equal("voice_speech_service", m2.reason);
+        equal("voice", m2.sourceKind);
+
+        // 电源键长按后的 passthrough 窗口
+        VDisplayHelper.LogMatch m3 = matcher.match("01-01 00:00:10.000 1000 1 1 V KEYLOG_SinglePowerKeyMonitor: PowerKey:onLongPress", 30);
+        equal("power_long_press", m3.reason);
+        equal("power", m3.sourceKind);
+        VDisplayHelper.LogMatch m4 = matcher.match("01-01 00:00:10.500 1000 1 1 I ActivityManager: ACTIVATE_SPEECH_ASSIST com.heytap.speechassist/.core.SpeechService callingPackage: android", 31);
+        equal("power_speech_service", m4.reason);
+        equal("power", m4.sourceKind);
+    }
+
     public static void main(String[] args) throws Exception {
         labels();
         effortFlow();
         freshChat();
         accessibility();
         safeTapAndHangup();
-        System.out.println("PASS: effort and cancellation, fresh-chat stability, display and accessibility, tap and hangup");
+        daemonHelpers();
+        System.out.println("PASS: effort and cancellation, fresh-chat stability, display and accessibility, tap and hangup, daemon helpers");
     }
 }

@@ -1,7 +1,13 @@
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.PrintWriter;
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -10,13 +16,19 @@ import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -36,6 +48,10 @@ public class VDisplayHelper {
     private static final int FLAG_STEAL_TOP_FOCUS_DISABLED = 65536;
 
     private static final int PARTIAL_WAKE_LOCK = 1;
+    private static final int POWER_MODE_FIXED_PERFORMANCE = 3;
+    private static final int POWER_MODE_LAUNCH = 5;
+    private static final int POWER_BOOST_INTERACTION = 0;
+    private static final long PERF_BOOST_MAX_MS = 6500;
     private static final int SOURCE_TOUCHSCREEN = 0x00001002;
     private static final int ACTION_DOWN = 0;
     private static final int ACTION_UP = 1;
@@ -44,16 +60,49 @@ public class VDisplayHelper {
     private static final long HANGUP_BUDGET_MS = 4400;
     private static final long EFFORT_RECOVERY_MS = 1200;
     private static final int INJECT_MODE_WAIT_FOR_FINISH = 2;
+    private static final int ACTION_CLICK = 16;
 
     private static final String CHATGPT_PKG = "com.openai.chatgpt";
     private static final String CHATGPT_MAIN_COMPONENT = CHATGPT_PKG + "/.MainActivity";
+    private static final String SPEECH_ASSIST_PKG = "com.heytap.speechassist";
+    private static final String WAKEUP_PKG = "com.oplus.ovoicemanager.wakeup";
+    private static final String GOOGLE_ASSIST_PKG = "com.google.android.googlequicksearchbox";
+    private static final String GEMINI_ENTRY_COMPONENT = "com.google.android.apps.bard/.shellapp.BardEntryPointActivity";
+    private static final String ASSISTANT_ROLE = "android.app.role.ASSISTANT";
     private static final String NEW_CHAT_URL = "https://chatgpt.com/";
     private static final String VOICE_URL = "https://chatgpt.com/voice";
+    private static final String CTRL_SOCKET_NAME = "breeno2chatgpt.ctrl";
+    private static final int VOICE_SESSION_FLAGS = 4;
 
     private static final String VOICE_SERVICE = "com.openai.voice.webrtc.VoiceModeForegroundService";
     private static final BooleanSupplier NEVER_STOP = () -> false;
 
     private static volatile boolean sStopRequested = false;
+    private static final Object sMainLooperLock = new Object();
+
+    private static void ensureMainLooper() {
+        synchronized (sMainLooperLock) {
+            try {
+                Class<?> looperCls = Class.forName("android.os.Looper");
+                if (looperCls.getMethod("getMainLooper").invoke(null) != null) return;
+                CountDownLatch ready = new CountDownLatch(1);
+                Thread t = new Thread(() -> {
+                    try {
+                        looperCls.getMethod("prepareMainLooper").invoke(null);
+                    } catch (Throwable ignored) {
+                    } finally {
+                        ready.countDown();
+                    }
+                    try {
+                        looperCls.getMethod("loop").invoke(null);
+                    } catch (Throwable ignored) {}
+                }, "b2c-main-looper");
+                t.setDaemon(true);
+                t.start();
+                ready.await(1500, TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {}
+        }
+    }
 
     static final class Box {
         final int left, top, right, bottom;
@@ -67,11 +116,15 @@ public class VDisplayHelper {
 
     static final class UiSnapshot {
         Box startBtn;
+        Object startNode;
         Box newChatBtn;
+        Object newChatNode;
         Box effortBtn;
+        Object effortNode;
         String effortLevel = "unknown";
         Box sliderBar;
         Box closeBtn;
+        Object closeNode;
         Box endBtn;
         Object endNode;
         String sliderLabelLevel = "";
@@ -136,9 +189,7 @@ public class VDisplayHelper {
         }
 
         private void open() throws Exception {
-            try {
-                Class.forName("android.os.Looper").getMethod("prepareMainLooper").invoke(null);
-            } catch (Throwable ignored) {}
+            ensureMainLooper();
 
             Class<?> htCls = Class.forName("android.os.HandlerThread");
             handlerThread = htCls.getConstructor(String.class).newInstance("b2c-uia");
@@ -279,18 +330,22 @@ public class VDisplayHelper {
                             String tl = txt.toLowerCase(Locale.ROOT);
                             if (dl.startsWith("调整强度") || dl.startsWith("adjust effort") || dl.startsWith("effort")) {
                                 snap.effortBtn = box;
+                                snap.effortNode = node;
                                 snap.effortLevel = parseLevel(dl);
                             } else if (dl.equals("开始语音对话") || dl.equals("start voice")
                                     || dl.equals("start voice conversation") || dl.equals("start voice mode")
                                     || dl.equals("voice")) {
                                 snap.startBtn = box;
+                                snap.startNode = node;
                             } else if (dl.equals("新聊天") || dl.equals("新建聊天") || dl.equals("new chat")) {
                                 snap.newChatBtn = box;
+                                snap.newChatNode = node;
                                 snap.inExistingChat = true;
                             } else if (dl.startsWith("调整智能级别") || dl.startsWith("adjust intelligence")) {
                                 snap.sliderBar = box;
                             } else if (dl.equals("关闭") || dl.equals("close")) {
                                 snap.closeBtn = box;
+                                snap.closeNode = node;
                             } else if (snap.endBtn == null && (dl.equals("结束") || dl.equals("end")
                                     || dl.equals("end voice") || dl.equals("end voice mode"))) {
                                 snap.endBtn = box;
@@ -370,7 +425,7 @@ public class VDisplayHelper {
 
     public static void main(String[] args) {
         if (args.length < 1) {
-            System.err.println("Usage: VDisplayHelper <app_xhigh|voice_xhigh|vscreen|vscreen_test> [args...]");
+            System.err.println("Usage: VDisplayHelper <app_xhigh|voice_xhigh|vscreen|vscreen_test|daemon|ctrl> [args...]");
             System.exit(2);
         }
         String cmd = args[0];
@@ -383,13 +438,30 @@ public class VDisplayHelper {
         } else if ("vscreen".equals(cmd) || "vscreen_test".equals(cmd)) {
             boolean testOnly = "vscreen_test".equals(cmd);
             String subMode = args.length > 1 ? args[1] : "app_xhigh";
-            int w = args.length > 2 ? Integer.parseInt(args[2]) : 720;
-            int h = args.length > 3 ? Integer.parseInt(args[3]) : 1600;
-            int dpi = args.length > 4 ? Integer.parseInt(args[4]) : 320;
+            int w = args.length > 2 ? Integer.parseInt(args[2]) : 0;
+            int h = args.length > 3 ? Integer.parseInt(args[3]) : 0;
+            int dpi = args.length > 4 ? Integer.parseInt(args[4]) : 0;
             String stateDir = "/data/local/tmp/breeno2chatgpt.state/";
             String stateFile = args.length > 5 ? args[5] : stateDir + "vdisplay.state";
             String stopFile = args.length > 6 ? args[6] : stateDir + "vdisplay.stop";
             int rc = runVscreenSession(subMode, w, h, dpi, stateFile, stopFile, testOnly);
+            System.exit(rc);
+        } else if ("daemon".equals(cmd)) {
+            String confFile = args.length > 1 ? args[1] : "/data/local/tmp/breeno2chatgpt.conf";
+            String logFile = args.length > 2 ? args[2] : "/data/local/tmp/breeno2chatgpt.log";
+            String pidFile = args.length > 3 ? args[3] : "/data/local/tmp/breeno2chatgpt.pid";
+            String stateDir = args.length > 4 ? args[4] : "/data/local/tmp/breeno2chatgpt.state";
+            String wakeupUid = args.length > 5 ? args[5] : "";
+            int rc = runDaemonServer(confFile, logFile, pidFile, stateDir, wakeupUid);
+            System.exit(rc);
+        } else if ("ctrl".equals(cmd)) {
+            if (args.length < 2) {
+                System.err.println("Usage: VDisplayHelper ctrl <command> [arg]");
+                System.exit(2);
+            }
+            StringBuilder line = new StringBuilder(args[1]);
+            for (int i = 2; i < args.length; i++) line.append(' ').append(args[i]);
+            int rc = runCtrlClient(line.toString());
             System.exit(rc);
         } else {
             System.err.println("Unknown command: " + cmd);
@@ -402,33 +474,197 @@ public class VDisplayHelper {
         System.out.flush();
     }
 
-    private static Object getIDisplayManager() throws Exception {
-        Class<?> dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
-        Object dmg = dmgCls.getMethod("getInstance").invoke(null);
-        Field f = dmgCls.getDeclaredField("mDm");
-        f.setAccessible(true);
-        return f.get(dmg);
-    }
-
+    private static volatile Object sCachedDm;
+    private static volatile Object sCachedDmg;
     private static volatile Object sCachedPm;
     private static volatile Object sCachedWm;
+    private static volatile Object sCachedAm;
+    private static volatile Object sCachedAtm;
+    private static volatile Object sCachedVis;
+    private static volatile Object sCachedRole;
+    private static volatile Method sPmSetPowerMode;
+    private static volatile Method sPmSetPowerBoost;
+    private static volatile Method sAmForceStop;
+    private static volatile Method sAmGetServices;
+    private static volatile Method sAtmStartActivityAsUser;
+    private static volatile Method sVisShowSession;
+    private static volatile Method sRoleGetHolders;
+    private static volatile Method sWmIsKeyguardLocked;
+    private static volatile Method sDmgGetDisplayInfo;
+    private static volatile Field sDisplayInfoState;
+    private static volatile Field sRunningServiceField;
+    private static volatile int[] sCachedHalfSpec;
+
+    private static Object getDisplayManagerGlobal() throws Exception {
+        if (sCachedDmg != null) return sCachedDmg;
+        Class<?> dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
+        sCachedDmg = dmgCls.getMethod("getInstance").invoke(null);
+        sDmgGetDisplayInfo = dmgCls.getMethod("getDisplayInfo", int.class);
+        return sCachedDmg;
+    }
+
+    private static Object getIDisplayManager() throws Exception {
+        if (sCachedDm != null) return sCachedDm;
+        Object dmg = getDisplayManagerGlobal();
+        Field f = dmg.getClass().getDeclaredField("mDm");
+        f.setAccessible(true);
+        sCachedDm = f.get(dmg);
+        return sCachedDm;
+    }
+
+    private static Object getBinderService(String name, String stubClass) throws Exception {
+        Class<?> smCls = Class.forName("android.os.ServiceManager");
+        Object binder = smCls.getMethod("getService", String.class).invoke(null, name);
+        if (binder == null) throw new IllegalStateException("service unavailable: " + name);
+        return Class.forName(stubClass).getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, binder);
+    }
 
     private static Object getIPowerManager() throws Exception {
         if (sCachedPm != null) return sCachedPm;
-        Class<?> smCls = Class.forName("android.os.ServiceManager");
-        Object binder = smCls.getMethod("getService", String.class).invoke(null, "power");
-        Class<?> stubCls = Class.forName("android.os.IPowerManager$Stub");
-        sCachedPm = stubCls.getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, binder);
-        return sCachedPm;
+        Object pm = getBinderService("power", "android.os.IPowerManager$Stub");
+        try { sPmSetPowerMode = pm.getClass().getMethod("setPowerMode", int.class, boolean.class); } catch (Throwable ignored) {}
+        try { sPmSetPowerBoost = pm.getClass().getMethod("setPowerBoost", int.class, int.class); } catch (Throwable ignored) {}
+        sCachedPm = pm;
+        return pm;
     }
 
     private static Object getIWindowManager() throws Exception {
         if (sCachedWm != null) return sCachedWm;
-        Class<?> smCls = Class.forName("android.os.ServiceManager");
-        Object binder = smCls.getMethod("getService", String.class).invoke(null, "window");
-        Class<?> stubCls = Class.forName("android.view.IWindowManager$Stub");
-        sCachedWm = stubCls.getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, binder);
-        return sCachedWm;
+        Object wm = getBinderService("window", "android.view.IWindowManager$Stub");
+        try { sWmIsKeyguardLocked = wm.getClass().getMethod("isKeyguardLocked"); } catch (Throwable ignored) {}
+        sCachedWm = wm;
+        return wm;
+    }
+
+    private static Object getIActivityManager() throws Exception {
+        if (sCachedAm != null) return sCachedAm;
+        Object am = getBinderService("activity", "android.app.IActivityManager$Stub");
+        try { sAmForceStop = am.getClass().getMethod("forceStopPackage", String.class, int.class); } catch (Throwable ignored) {}
+        try { sAmGetServices = am.getClass().getMethod("getServices", int.class, int.class); } catch (Throwable ignored) {}
+        sCachedAm = am;
+        return am;
+    }
+
+    private static Object getIActivityTaskManager() throws Exception {
+        if (sCachedAtm != null) return sCachedAtm;
+        Object atm = getBinderService("activity_task", "android.app.IActivityTaskManager$Stub");
+        try {
+            sAtmStartActivityAsUser = atm.getClass().getMethod("startActivityAsUser",
+                    Class.forName("android.app.IApplicationThread"), String.class, String.class,
+                    Class.forName("android.content.Intent"), String.class, Class.forName("android.os.IBinder"),
+                    String.class, int.class, int.class, Class.forName("android.app.ProfilerInfo"),
+                    Class.forName("android.os.Bundle"), int.class);
+        } catch (Throwable ignored) {}
+        sCachedAtm = atm;
+        return atm;
+    }
+
+    private static Object getIVoiceInteractionManagerService() throws Exception {
+        if (sCachedVis != null) return sCachedVis;
+        Object vis = getBinderService("voiceinteraction", "com.android.internal.app.IVoiceInteractionManagerService$Stub");
+        try {
+            sVisShowSession = vis.getClass().getMethod("showSessionFromSession",
+                    Class.forName("android.os.IBinder"), Class.forName("android.os.Bundle"), int.class, String.class);
+        } catch (Throwable ignored) {}
+        sCachedVis = vis;
+        return vis;
+    }
+
+    private static Object getIRoleManager() throws Exception {
+        if (sCachedRole != null) return sCachedRole;
+        Object role = getBinderService("role", "android.app.role.IRoleManager$Stub");
+        try { sRoleGetHolders = role.getClass().getMethod("getRoleHoldersAsUser", String.class, int.class); } catch (Throwable ignored) {}
+        sCachedRole = role;
+        return role;
+    }
+
+    private static void prewarmServices() {
+        try { getIPowerManager(); } catch (Throwable ignored) {}
+        try { getIWindowManager(); } catch (Throwable ignored) {}
+        try { getIDisplayManager(); } catch (Throwable ignored) {}
+        try { getIActivityManager(); } catch (Throwable ignored) {}
+        try { getIActivityTaskManager(); } catch (Throwable ignored) {}
+        try { getIVoiceInteractionManagerService(); } catch (Throwable ignored) {}
+        try { getIRoleManager(); } catch (Throwable ignored) {}
+        try { resolveVirtualDisplaySpec(0, 0, 0); } catch (Throwable ignored) {}
+    }
+
+    static int[] computeHalfDisplaySpec(int lw, int lh, int ld) {
+        if (lw < 480 || lh < 800 || ld < 160) return new int[]{720, 1600, 320};
+        int w = Math.max(480, (lw / 2) & ~1);
+        int h = Math.max(800, (lh / 2) & ~1);
+        int dpi = Math.max(160, ld / 2);
+        return new int[]{w, h, dpi};
+    }
+
+    private static int[] resolveVirtualDisplaySpec(int reqW, int reqH, int reqDpi) {
+        if (reqW > 0 && reqH > 0 && reqDpi > 0) return new int[]{reqW, reqH, reqDpi};
+        if (sCachedHalfSpec != null) return sCachedHalfSpec;
+        try {
+            Object dmg = getDisplayManagerGlobal();
+            Object info = sDmgGetDisplayInfo.invoke(dmg, 0);
+            int lw = info.getClass().getField("logicalWidth").getInt(info);
+            int lh = info.getClass().getField("logicalHeight").getInt(info);
+            int ld = info.getClass().getField("logicalDensityDpi").getInt(info);
+            sCachedHalfSpec = computeHalfDisplaySpec(lw, lh, ld);
+            return sCachedHalfSpec;
+        } catch (Throwable ignored) {
+            return new int[]{720, 1600, 320};
+        }
+    }
+
+    private static final ScheduledExecutorService sBoostTimer = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "b2c-boost-guard");
+        t.setDaemon(true);
+        return t;
+    });
+
+    static final class PerfBoost {
+        private final Object pm;
+        private final AtomicBoolean active = new AtomicBoolean(false);
+        private volatile ScheduledFuture<?> guard;
+
+        PerfBoost(Object pm) { this.pm = pm; }
+
+        void engage(long maxHoldMs) {
+            if (pm == null || !active.compareAndSet(false, true)) return;
+            try {
+                if (sPmSetPowerMode != null) {
+                    sPmSetPowerMode.invoke(pm, POWER_MODE_LAUNCH, true);
+                    sPmSetPowerMode.invoke(pm, POWER_MODE_FIXED_PERFORMANCE, true);
+                }
+                if (sPmSetPowerBoost != null) {
+                    sPmSetPowerBoost.invoke(pm, POWER_BOOST_INTERACTION, (int) Math.min(maxHoldMs, 4000));
+                }
+                guard = sBoostTimer.schedule(this::release, maxHoldMs, TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {
+                release();
+            }
+        }
+
+        void release() {
+            ScheduledFuture<?> f = guard;
+            guard = null;
+            if (f != null) f.cancel(false);
+            if (pm == null || !active.compareAndSet(true, false)) return;
+            try {
+                if (sPmSetPowerMode != null) {
+                    sPmSetPowerMode.invoke(pm, POWER_MODE_FIXED_PERFORMANCE, false);
+                    sPmSetPowerMode.invoke(pm, POWER_MODE_LAUNCH, false);
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static boolean forceStopPackageFast(String pkg, BooleanSupplier stopped) {
+        try {
+            Object am = getIActivityManager();
+            if (sAmForceStop != null) {
+                sAmForceStop.invoke(am, pkg, 0);
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return execOut(stopped, "cmd", "activity", "force-stop", pkg).ok();
     }
 
     private static Object createCallback() throws Exception {
@@ -467,7 +703,6 @@ public class VDisplayHelper {
                 | FLAG_SUPPORTS_TOUCH
                 | FLAG_ROTATES_WITH_CONTENT
                 | FLAG_DESTROY_CONTENT_ON_REMOVAL
-                | FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS
                 | FLAG_TRUSTED
                 | FLAG_OWN_DISPLAY_GROUP
                 | FLAG_ALWAYS_UNLOCKED
@@ -702,11 +937,36 @@ public class VDisplayHelper {
 
     enum VoiceService { ACTIVE, INACTIVE, UNKNOWN }
 
+    private static final int MAX_RUNNING_SERVICES = 2000;
+
     private static VoiceService voiceService(BooleanSupplier stopped) {
-        return voiceService(stopped, nowMillis() + 1500);
+        return voiceService(stopped, nowMillis() + 1500, true);
     }
 
     private static VoiceService voiceService(BooleanSupplier stopped, long deadline) {
+        return voiceService(stopped, deadline, true);
+    }
+
+    private static VoiceService voiceService(BooleanSupplier stopped, long deadline, boolean verifyInactive) {
+        if (stopped.getAsBoolean() || remainingMillis(deadline) == 0) return VoiceService.UNKNOWN;
+        try {
+            Object am = getIActivityManager();
+            if (sAmGetServices != null) {
+                Object list = sAmGetServices.invoke(am, MAX_RUNNING_SERVICES, 0);
+                if (list instanceof List) {
+                    List<?> items = (List<?>) list;
+                    for (Object item : items) {
+                        if (item == null) continue;
+                        if (sRunningServiceField == null) sRunningServiceField = item.getClass().getField("service");
+                        Object cn = sRunningServiceField.get(item);
+                        if (cn != null && cn.toString().contains(VOICE_SERVICE)) return VoiceService.ACTIVE;
+                    }
+                    if (!verifyInactive && !items.isEmpty() && items.size() < MAX_RUNNING_SERVICES) {
+                        return VoiceService.INACTIVE;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
         CommandResult result = execOut(stopped, deadline, "dumpsys", "-t", "1", "activity", "services", CHATGPT_PKG);
         if (!result.ok() || result.output.contains("DUMP TIMEOUT") || result.output.contains("Permission Denial")
                 || !result.output.contains("ACTIVITY MANAGER SERVICES")) return VoiceService.UNKNOWN;
@@ -721,11 +981,11 @@ public class VDisplayHelper {
         if (stopped.getAsBoolean() || remainingMillis(deadline) == 0) return false;
         boolean on;
         try {
-            Class<?> manager = Class.forName("android.hardware.display.DisplayManagerGlobal");
-            Object global = manager.getMethod("getInstance").invoke(null);
-            Object info = manager.getMethod("getDisplayInfo", int.class).invoke(global, 0);
+            Object global = getDisplayManagerGlobal();
+            Object info = sDmgGetDisplayInfo.invoke(global, 0);
+            if (sDisplayInfoState == null) sDisplayInfoState = info.getClass().getField("state");
             // android.view.Display.STATE_ON
-            on = info.getClass().getField("state").getInt(info) == 2;
+            on = sDisplayInfoState.getInt(info) == 2;
         } catch (Exception ignored) {
             CommandResult display = execOut(stopped, deadline, "dumpsys", "-t", "1", "display");
             on = display.ok() && mainDisplayOn(display.output);
@@ -733,6 +993,7 @@ public class VDisplayHelper {
         if (!on || stopped.getAsBoolean() || remainingMillis(deadline) == 0) return false;
         try {
             Object wm = getIWindowManager();
+            if (sWmIsKeyguardLocked != null) return !(Boolean) sWmIsKeyguardLocked.invoke(wm);
             return !(Boolean) wm.getClass().getMethod("isKeyguardLocked").invoke(wm);
         } catch (Exception ignored) {}
         CommandResult trust = execOut(stopped, deadline, "dumpsys", "-t", "1", "trust");
@@ -797,6 +1058,7 @@ public class VDisplayHelper {
     interface VoiceUi {
         UiSnapshot snapshot();
         boolean tap(int x, int y);
+        default boolean tapNode(Object node, Box box) { return box != null && tap(box.cx(), box.cy()); }
         boolean stopped();
         long now();
         void pause(long milliseconds) throws InterruptedException;
@@ -845,6 +1107,19 @@ public class VDisplayHelper {
             }
         }
 
+        public boolean tapNode(Object node, Box box) {
+            synchronized (uia) {
+                if (stopped()) return false;
+                if (node != null && (display > 0 || (isMainScreenUnlocked(stop, Math.min(deadline, now() + 2500))
+                        && uia.chatGptFocusedOnMain()))) {
+                    try {
+                        if (Boolean.TRUE.equals(uia.mPerformAction.invoke(node, ACTION_CLICK))) return true;
+                    } catch (Throwable ignored) {}
+                }
+            }
+            return box != null && tap(box.cx(), box.cy());
+        }
+
         public VoiceUi forRecovery(long recoveryDeadline) {
             return new AndroidVoiceUi(uia, display, power, NEVER_STOP, recoveryDeadline);
         }
@@ -874,7 +1149,7 @@ public class VDisplayHelper {
     }
 
     static boolean closeSlider(VoiceUi ui, UiSnapshot snap) {
-        if (snap.closeBtn != null) return tap(ui, snap.closeBtn);
+        if (snap.closeBtn != null) return ui.tapNode(snap.closeNode, snap.closeBtn);
         Box bar = snap.sliderBar;
         return bar != null && ui.tap(bar.cx(), Math.max(120, Math.min(bar.top / 3, bar.top - 450)));
     }
@@ -939,7 +1214,7 @@ public class VDisplayHelper {
                     log("EFFORT_CONFIRMED_XHIGH");
                     return true;
                 }
-                if (!tap(ui, snap.effortBtn)) break;
+                if (!ui.tapNode(snap.effortNode, snap.effortBtn)) break;
                 snap = awaitSlider(ui, Math.min(deadline, ui.now() + 1800));
                 if (snap.sliderBar == null) continue;
                 if ("pro".equals(snap.sliderLabelLevel) && !"pro".equals(selected)) {
@@ -1025,8 +1300,44 @@ public class VDisplayHelper {
         return false;
     }
 
+    private static boolean startActivityDirect(int display, String componentPkg, String componentCls, String viewUrl) {
+        try {
+            Object atm = getIActivityTaskManager();
+            if (sAtmStartActivityAsUser == null) return false;
+            Class<?> intentCls = Class.forName("android.content.Intent");
+            Object intent;
+            if (viewUrl != null) {
+                Class<?> uriCls = Class.forName("android.net.Uri");
+                Object uri = uriCls.getMethod("parse", String.class).invoke(null, viewUrl);
+                intent = intentCls.getConstructor(String.class, uriCls).newInstance("android.intent.action.VIEW", uri);
+                if (componentPkg != null) intentCls.getMethod("setPackage", String.class).invoke(intent, componentPkg);
+            } else {
+                Class<?> cnCls = Class.forName("android.content.ComponentName");
+                intent = intentCls.getConstructor().newInstance();
+                Object comp = cnCls.getConstructor(String.class, String.class).newInstance(componentPkg, componentCls);
+                intentCls.getMethod("setComponent", cnCls).invoke(intent, comp);
+            }
+            // FLAG_ACTIVITY_NEW_TASK (0x10000000) | FLAG_ACTIVITY_NO_ANIMATION (0x00010000)
+            intentCls.getMethod("addFlags", int.class).invoke(intent, display > 0 ? 0x10010000 : 0x10000000);
+            Object bundle = null;
+            if (display > 0) {
+                Class<?> aoCls = Class.forName("android.app.ActivityOptions");
+                Object ao = aoCls.getMethod("makeBasic").invoke(null);
+                aoCls.getMethod("setLaunchDisplayId", int.class).invoke(ao, display);
+                bundle = aoCls.getMethod("toBundle").invoke(ao);
+            }
+            int rc = (Integer) sAtmStartActivityAsUser.invoke(atm, null, "com.android.shell", null,
+                    intent, null, null, null, 0, 0, null, bundle, 0);
+            return rc >= 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static boolean startChatGpt(int display, String url, BooleanSupplier stopped) {
+        if (stopped.getAsBoolean()) return false;
         if (NEW_CHAT_URL.equals(url)) {
+            if (startActivityDirect(display, CHATGPT_PKG, CHATGPT_PKG + ".MainActivity", null)) return true;
             List<String> direct = new ArrayList<>(java.util.Arrays.asList("cmd", "activity", "start-activity"));
             if (display > 0) {
                 direct.add("--display");
@@ -1035,6 +1346,8 @@ public class VDisplayHelper {
             java.util.Collections.addAll(direct, "-n", CHATGPT_MAIN_COMPONENT);
             CommandResult directResult = execOut(stopped, direct.toArray(new String[0]));
             if (directResult.ok()) return true;
+        } else {
+            if (startActivityDirect(display, CHATGPT_PKG, null, url)) return true;
         }
         List<String> args = new ArrayList<>(java.util.Arrays.asList("cmd", "activity", "start-activity"));
         if (display > 0) {
@@ -1049,7 +1362,7 @@ public class VDisplayHelper {
 
     static boolean enterFreshChatVoice(VoiceUi ui, long timeoutMs, Runnable startingVoice) throws InterruptedException {
         long deadline = ui.now() + timeoutMs;
-        ui.pause(80);
+        ui.pause(40);
         boolean clickedStart = false;
         long retryAt = 0;
         long homeSince = -1;
@@ -1060,9 +1373,9 @@ public class VDisplayHelper {
                 clickedStart = false;
                 homeSince = -1;
                 homeFrames = 0;
-                if (!snap.inVoice() && ui.now() >= retryAt && tap(ui, snap.newChatBtn)) {
+                if (!snap.inVoice() && ui.now() >= retryAt && ui.tapNode(snap.newChatNode, snap.newChatBtn)) {
                     retryAt = ui.now() + 600;
-                    ui.pause(140);
+                    ui.pause(100);
                     continue;
                 }
             } else if (snap.inVoice()) {
@@ -1078,7 +1391,7 @@ public class VDisplayHelper {
                     homeFrames++;
                     if (ui.now() >= retryAt && homeFrames >= 2 && ui.now() - homeSince >= 160) {
                         startingVoice.run();
-                        if (tap(ui, snap.startBtn)) {
+                        if (ui.tapNode(snap.startNode, snap.startBtn)) {
                             clickedStart = true;
                             homeSince = -1;
                             homeFrames = 0;
@@ -1087,14 +1400,18 @@ public class VDisplayHelper {
                     }
                 }
             }
-            ui.pause(80);
+            ui.pause(40);
         }
         if (!ui.stopped()) log("FRESH_VOICE_UNCONFIRMED: no verified new chat voice UI");
         return false;
     }
 
     private static int runMainDisplayFlow(boolean appMode) {
-        BooleanSupplier stopped = () -> sStopRequested;
+        return runMainDisplayFlow(appMode, () -> sStopRequested, true);
+    }
+
+    private static int runMainDisplayFlow(boolean appMode, BooleanSupplier externalStop, boolean installHook) {
+        BooleanSupplier stopped = () -> sStopRequested || externalStop.getAsBoolean();
         AtomicBoolean cleaned = new AtomicBoolean();
         CountDownLatch finished = new CountDownLatch(1);
         UiaSession[] session = new UiaSession[1];
@@ -1103,11 +1420,13 @@ public class VDisplayHelper {
                 if (cleaned.compareAndSet(false, true) && session[0] != null) session[0].close();
             }
         };
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            sStopRequested = true;
-            try { finished.await(1400, TimeUnit.MILLISECONDS); }
-            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-        }, "b2c-main-cleanup"));
+        if (installHook) {
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                sStopRequested = true;
+                try { finished.await(1400, TimeUnit.MILLISECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }, "b2c-main-cleanup"));
+        }
         FutureTask<UiaSession> uiaTask = null;
         try {
             if (!isMainScreenUnlocked(stopped)) {
@@ -1173,11 +1492,15 @@ public class VDisplayHelper {
         final File stateFile, stopMarker;
         final int pid;
         final long started;
+        final AtomicBoolean cancelRequested = new AtomicBoolean();
         final AtomicBoolean cleaned = new AtomicBoolean();
         final CountDownLatch finished = new CountDownLatch(1);
+        final CountDownLatch opened = new CountDownLatch(1);
         Object dm, callback, power, wakeLock, reader, imageThread;
+        PerfBoost perfBoost;
         UiaSession uia;
         int display = -1;
+        volatile String state = "STARTING";
         volatile boolean mayOwnVoice;
         volatile String reason = "ERROR";
 
@@ -1188,8 +1511,22 @@ public class VDisplayHelper {
             started = (Long) Class.forName("android.os.SystemClock").getMethod("elapsedRealtime").invoke(null) / 1000;
         }
 
+        void requestStop() {
+            cancelRequested.set(true);
+        }
+
+        boolean inGracePeriod() {
+            try {
+                long nowSec = (Long) Class.forName("android.os.SystemClock").getMethod("elapsedRealtime").invoke(null) / 1000;
+                long age = nowSec - started;
+                return "STARTING".equals(state) && age >= 0 && age < 8;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+
         boolean stopped() {
-            if (sStopRequested) return true;
+            if (sStopRequested || cancelRequested.get()) return true;
             try {
                 return stopMarker.exists() && new String(Files.readAllBytes(stopMarker.toPath()), StandardCharsets.UTF_8)
                         .trim().equals(Integer.toString(pid));
@@ -1198,36 +1535,46 @@ public class VDisplayHelper {
             }
         }
 
-        void publish(String state) throws IOException {
-            File temporary = new File(stateFile + ".tmp." + pid);
-            String contents = "STATE=" + state + "\nPID=" + pid + "\nDISPLAY=" + Math.max(display, 0)
+        void publish(String nextState) throws IOException {
+            state = nextState;
+            File temporary = new File(stateFile + ".tmp." + pid + "." + Thread.currentThread().getId());
+            String contents = "STATE=" + nextState + "\nPID=" + pid + "\nDISPLAY=" + Math.max(display, 0)
                     + "\nSTARTED=" + started + "\nREASON=" + reason + "\n";
             Files.write(temporary.toPath(), contents.getBytes(StandardCharsets.UTF_8));
             Files.move(temporary.toPath(), stateFile.toPath(), StandardCopyOption.ATOMIC_MOVE,
                     StandardCopyOption.REPLACE_EXISTING);
         }
 
-        synchronized void open(int w, int h, int dpi) throws Exception {
-            if (stopped()) return;
-            reason = "INITIALIZING";
-            // 先接过 CPU PARTIAL_WAKE_LOCK 再发布 STARTING，通知 Shell 可立即停小布且不触发休眠。
-            power = getIPowerManager();
-            wakeLock = acquirePartialWakeLock(power);
-            publish("STARTING");
-            dm = getIDisplayManager();
-            callback = createCallback();
-            reader = createImageReader(w, h);
-            Class<?> ht = Class.forName("android.os.HandlerThread");
-            imageThread = ht.getConstructor(String.class).newInstance("b2c-image-drain");
-            ht.getMethod("start").invoke(imageThread);
-            Class<?> handler = Class.forName("android.os.Handler");
-            Object drainHandler = handler.getConstructor(Class.forName("android.os.Looper"))
-                    .newInstance(ht.getMethod("getLooper").invoke(imageThread));
-            drainImages(reader, drainHandler);
-            display = createVirtualDisplay(dm, callback, getSurface(reader), w, h, dpi);
-            if (display <= 0) throw new IllegalStateException("CREATE_FAILED display=" + display);
-            publish("STARTING");
-            wakeVirtualDisplay(power, display);
+        synchronized void open(int w, int h, int dpi, Object existingWakeLock, PerfBoost existingBoost) throws Exception {
+            try {
+                if (stopped()) return;
+                reason = "INITIALIZING";
+                power = getIPowerManager();
+                wakeLock = existingWakeLock != null ? existingWakeLock : acquirePartialWakeLock(power);
+                if (existingBoost != null) {
+                    perfBoost = existingBoost;
+                } else {
+                    perfBoost = new PerfBoost(power);
+                    perfBoost.engage(PERF_BOOST_MAX_MS);
+                }
+                publish("STARTING");
+                dm = getIDisplayManager();
+                callback = createCallback();
+                reader = createImageReader(w, h);
+                Class<?> ht = Class.forName("android.os.HandlerThread");
+                imageThread = ht.getConstructor(String.class).newInstance("b2c-image-drain");
+                ht.getMethod("start").invoke(imageThread);
+                Class<?> handler = Class.forName("android.os.Handler");
+                Object drainHandler = handler.getConstructor(Class.forName("android.os.Looper"))
+                        .newInstance(ht.getMethod("getLooper").invoke(imageThread));
+                drainImages(reader, drainHandler);
+                display = createVirtualDisplay(dm, callback, getSurface(reader), w, h, dpi);
+                if (display <= 0) throw new IllegalStateException("CREATE_FAILED display=" + display);
+                publish("STARTING");
+                wakeVirtualDisplay(power, display);
+            } finally {
+                opened.countDown();
+            }
         }
 
         UiaSession openUia() throws Exception {
@@ -1247,8 +1594,14 @@ public class VDisplayHelper {
             if (stopped() || cleaned.get()) return false;
             reason = effort == EffortResult.XHIGH ? "CONNECTED" : "EFFORT_XHIGH_UNCONFIRMED";
             publish("ACTIVE");
-            uia.close();
-            uia = null;
+            if (uia != null) {
+                uia.close();
+                uia = null;
+            }
+            if (perfBoost != null) {
+                perfBoost.release();
+                perfBoost = null;
+            }
             releasePartialWakeLock(power, wakeLock);
             wakeLock = null;
             return true;
@@ -1289,17 +1642,28 @@ public class VDisplayHelper {
             if (!cleaned.compareAndSet(false, true)) return;
             publishCleanup("STOPPING");
             try {
+                if (perfBoost != null) {
+                    perfBoost.release();
+                    perfBoost = null;
+                }
                 if (shouldHangup && display > 0 && mayOwnVoice) reason = hangupReason(reason, hangup());
             } catch (Exception e) {
                 reason = "HANGUP_UNCONFIRMED";
                 log("HANGUP_ERROR: " + e);
             } finally {
-                if (uia != null) uia.close();
+                if (uia != null) {
+                    uia.close();
+                    uia = null;
+                }
                 releaseVirtualDisplay(dm, callback);
                 closeImageReader(reader);
                 if (imageThread != null) {
                     try { imageThread.getClass().getMethod("quitSafely").invoke(imageThread); }
                     catch (Exception e) { log("IMAGE_THREAD_CLOSE_FAILED: " + e); }
+                }
+                if (perfBoost != null) {
+                    perfBoost.release();
+                    perfBoost = null;
                 }
                 releasePartialWakeLock(power, wakeLock);
                 wakeLock = null;
@@ -1308,8 +1672,8 @@ public class VDisplayHelper {
             }
         }
 
-        private void publishCleanup(String state) {
-            try { publish(state); } catch (IOException e) { log("STATE_WRITE_FAILED: " + e); }
+        private void publishCleanup(String nextState) {
+            try { publish(nextState); } catch (IOException e) { log("STATE_WRITE_FAILED: " + e); }
         }
     }
 
@@ -1356,18 +1720,33 @@ public class VDisplayHelper {
             if (!"HANDOFF_TO_MAIN_DISPLAY".equals(session.reason) && !session.cleaned.get()) session.reason = "SIGNAL";
             session.cleanup(!"HANDOFF_TO_MAIN_DISPLAY".equals(session.reason));
         }, "b2c-vscreen-cleanup"));
+        return executeVscreenSession(session, mode, w, h, dpi, testOnly, null, null, true);
+    }
 
+    private static int executeVscreenSession(VscreenSession session, String mode, int reqW, int reqH, int reqDpi,
+                                             boolean testOnly, Object inheritedWakeLock, PerfBoost inheritedBoost,
+                                             boolean ensureAppOps) {
+        return executeVscreenSession(session, mode, reqW, reqH, reqDpi, testOnly, inheritedWakeLock, inheritedBoost, ensureAppOps, null);
+    }
+
+    private static int executeVscreenSession(VscreenSession session, String mode, int reqW, int reqH, int reqDpi,
+                                             boolean testOnly, Object inheritedWakeLock, PerfBoost inheritedBoost,
+                                             boolean ensureAppOps, java.util.function.Consumer<String> timingSink) {
+        long t0 = nowMillis();
         FutureTask<UiaSession> uiaTask = null;
         try {
-            session.open(w, h, dpi);
+            int[] spec = resolveVirtualDisplaySpec(reqW, reqH, reqDpi);
+            session.open(spec[0], spec[1], spec[2], inheritedWakeLock, inheritedBoost);
+            long tOpen = nowMillis() - t0;
             if (session.stopped()) return 0;
             int display = session.display;
-            // 建屏后立即并行连接 UiAutomation 与放行 PLAY_AUDIO，主线程第一时间拉起 ChatGPT。
-            Thread appOpsThread = new Thread(
-                    () -> execOut(session::stopped, "cmd", "appops", "set", CHATGPT_PKG, "PLAY_AUDIO", "allow"),
-                    "b2c-appops");
-            appOpsThread.setDaemon(true);
-            appOpsThread.start();
+            if (ensureAppOps) {
+                Thread appOpsThread = new Thread(
+                        () -> execOut(session::stopped, "cmd", "appops", "set", CHATGPT_PKG, "PLAY_AUDIO", "allow"),
+                        "b2c-appops");
+                appOpsThread.setDaemon(true);
+                appOpsThread.start();
+            }
             uiaTask = new FutureTask<>(session::openUia);
             Thread uiaThread = new Thread(uiaTask, "b2c-vscreen-uia-connect");
             uiaThread.setDaemon(true);
@@ -1379,13 +1758,17 @@ public class VDisplayHelper {
                 session.reason = "START_FAILED";
                 return 1;
             }
+            long tStart = nowMillis() - t0;
             UiaSession automation = uiaTask.get();
+            long tUia = nowMillis() - t0;
             VoiceUi ui = new AndroidVoiceUi(automation, display, session.power, session::stopped);
             if (appMode && !enterFreshChatVoice(ui, 9000, () -> session.mayOwnVoice = true)) {
                 session.reason = "FRESH_VOICE_UNCONFIRMED";
                 return 1;
             }
+            long tFresh = nowMillis() - t0;
             EffortResult effort = ensureVoiceEffortXhigh(ui, 9000);
+            long tEffort = nowMillis() - t0;
             log("XHIGH_READY=" + (effort == EffortResult.XHIGH));
             if (effort == EffortResult.UNSAFE) {
                 session.reason = "EFFORT_PRO_UNCONFIRMED";
@@ -1393,16 +1776,25 @@ public class VDisplayHelper {
             }
             if (session.stopped()) return 0;
             long connectDeadline = ui.now() + 5000;
+            int connectPoll = 0;
             while (!session.stopped() && ui.now() < connectDeadline) {
-                if (voiceService(session::stopped, Math.min(connectDeadline, ui.now() + 1500)) == VoiceService.ACTIVE
+                boolean verify = (connectPoll % 6 == 0) || (connectDeadline - ui.now() < 600);
+                connectPoll++;
+                if (voiceService(session::stopped, Math.min(connectDeadline, ui.now() + 1500), verify) == VoiceService.ACTIVE
                         && ui.snapshot().inVoice()) {
+                    long tActive = nowMillis() - t0;
+                    String timingMsg = "TIMING spec=" + spec[0] + "x" + spec[1] + "@" + spec[2]
+                            + " open=" + tOpen + "ms start=" + tStart + "ms uia=" + tUia
+                            + "ms fresh=" + tFresh + "ms effort=" + tEffort + "ms active=" + tActive + "ms";
+                    log(timingMsg);
+                    if (timingSink != null) timingSink.accept(timingMsg);
                     if (testOnly) {
                         session.reason = "TEST_COMPLETE";
                         return effort == EffortResult.XHIGH ? 0 : 1;
                     }
                     return session.activate(effort) ? keepVscreenAlive(session) : 0;
                 }
-                ui.pause(120);
+                ui.pause(50);
             }
             session.reason = "VOICE_NOT_STARTED";
             return 1;
@@ -1443,5 +1835,682 @@ public class VDisplayHelper {
             Thread.sleep(200);
         }
         return 0;
+    }
+
+    // ==================== 常驻休眠守护引擎（零 JVM 冷启 + 全 Binder 直连） ====================
+
+    static final class RouteConfig {
+        String voiceUnlocked = "chatgpt_voice";
+        String voiceLocked = "chatgpt_session";
+        String powerUnlocked = "chatgpt_voice";
+        String powerLocked = "chatgpt_session";
+        double handoffDelay = 0.25;
+        String voiceXhighMode = "app_xhigh";
+
+        static String normalizeTarget(String val, String fallback) {
+            if (val == null || val.isEmpty()) return fallback;
+            switch (val) {
+                case "chatgpt_session":
+                case "gemini_session":
+                case "chatgpt_voice":
+                case "chatgpt_vscreen":
+                case "off":
+                    return val;
+                case "gemini":
+                    return "gemini_session";
+                default:
+                    return fallback;
+            }
+        }
+
+        static String lockedDefault(String val) {
+            if (val == null || val.isEmpty() || "chatgpt_voice".equals(val)) return "chatgpt_session";
+            return normalizeTarget(val, "chatgpt_session");
+        }
+
+        static boolean validDelay(String s) {
+            return s != null && s.matches("0\\.0[5-9]|0\\.[1-9]|0\\.[1-9][0-9]|1\\.[0-9]|1\\.[0-9][0-9]|2\\.0|2\\.00");
+        }
+
+        static RouteConfig parse(String content) {
+            String voiceTarget = "", powerTarget = "", launchMode = "", interceptPower = "1";
+            String vu = "", vl = "", pu = "", pl = "", delay = "0.25", xhigh = "app_xhigh";
+            if (content != null) {
+                for (String rawLine : content.split("\n")) {
+                    String line = rawLine.trim();
+                    int eq = line.indexOf('=');
+                    if (eq <= 0 || line.startsWith("#")) continue;
+                    String k = line.substring(0, eq).trim();
+                    String v = line.substring(eq + 1).trim();
+                    if ((v.startsWith("\"") && v.endsWith("\"") && v.length() >= 2)
+                            || (v.startsWith("'") && v.endsWith("'") && v.length() >= 2)) {
+                        v = v.substring(1, v.length() - 1);
+                    }
+                    switch (k) {
+                        case "VOICE_TARGET": voiceTarget = v; break;
+                        case "POWER_TARGET": powerTarget = v; break;
+                        case "LAUNCH_MODE": launchMode = v; break;
+                        case "INTERCEPT_POWER_LONG_PRESS": interceptPower = v; break;
+                        case "VOICE_UNLOCKED_TARGET": vu = v; break;
+                        case "VOICE_LOCKED_TARGET": vl = v; break;
+                        case "POWER_UNLOCKED_TARGET": pu = v; break;
+                        case "POWER_LOCKED_TARGET": pl = v; break;
+                        case "HANDOFF_DELAY": delay = v; break;
+                        case "VOICE_XHIGH_MODE": xhigh = v; break;
+                        default: break;
+                    }
+                }
+            }
+            if (voiceTarget.isEmpty()) voiceTarget = launchMode;
+            if (powerTarget.isEmpty()) powerTarget = "0".equals(interceptPower) ? "off" : launchMode;
+            RouteConfig cfg = new RouteConfig();
+            cfg.voiceUnlocked = normalizeTarget(vu.isEmpty() ? voiceTarget : vu, "chatgpt_voice");
+            cfg.powerUnlocked = normalizeTarget(pu.isEmpty() ? powerTarget : pu, "chatgpt_voice");
+            cfg.voiceLocked = normalizeTarget(vl.isEmpty() ? lockedDefault(voiceTarget) : vl, "chatgpt_session");
+            cfg.powerLocked = normalizeTarget(pl.isEmpty() ? lockedDefault(powerTarget) : pl, "chatgpt_session");
+            cfg.handoffDelay = validDelay(delay) ? Double.parseDouble(delay) : 0.25;
+            cfg.voiceXhighMode = ("app_xhigh".equals(xhigh) || "voice_xhigh".equals(xhigh) || "off".equals(xhigh))
+                    ? xhigh : "app_xhigh";
+            return cfg;
+        }
+    }
+
+    static final class LogMatch {
+        final String reason;
+        final String sourceKind;
+        LogMatch(String reason, String sourceKind) {
+            this.reason = reason;
+            this.sourceKind = sourceKind;
+        }
+    }
+
+    static final class LogMatcher {
+        private final String wakeupUid;
+        private final String logcatSince;
+        long lastWakeMarker = 0;
+        long powerPassthroughUntil = 0;
+
+        LogMatcher(String wakeupUid, String logcatSince) {
+            this.wakeupUid = wakeupUid == null ? "" : wakeupUid.trim();
+            this.logcatSince = logcatSince;
+        }
+
+        private static boolean afterCursor(String ts, String since) {
+            if (since == null || since.isEmpty()) return true;
+            String sinceMonth = since.length() >= 2 ? since.substring(0, 2) : "";
+            String dayMonth = ts.length() >= 2 ? ts.substring(0, 2) : "";
+            if ("12".equals(sinceMonth) && "01".equals(dayMonth)) return true;
+            if ("01".equals(sinceMonth) && "12".equals(dayMonth)) return false;
+            return ts.compareTo(since) > 0;
+        }
+
+        LogMatch match(String line, long nowSec) {
+            if (line == null) return null;
+            if (!line.contains(WAKEUP_PKG) && !line.contains(SPEECH_ASSIST_PKG)
+                    && !line.contains("PowerKey:onLongPress") && !line.contains("Detect long press KEYCODE_POWER")) {
+                return null;
+            }
+            String[] parts = line.trim().split("\\s+", 7);
+            if (parts.length < 7) return null;
+            String day = parts[0], time = parts[1], sender = parts[2], record = parts[6];
+            if (!day.matches("\\d\\d-\\d\\d") || !time.matches("\\d\\d:\\d\\d:\\d\\d\\.\\d\\d\\d")) return null;
+            int colon = record.indexOf(':');
+            if (colon <= 0) return null;
+            String tag = record.substring(0, colon);
+            if (!"ActivityTaskManager".equals(tag) && !"ActivityManager".equals(tag)
+                    && !"PowerManagerService".equals(tag) && !"KEYLOG_SinglePowerKeyMonitor".equals(tag)) {
+                return null;
+            }
+            if (!afterCursor(day + " " + time, logcatSince)) return null;
+            String msg = record.substring(colon + 1);
+            boolean isSystem = "1000".equals(sender) || "system".equals(sender);
+            if (!isSystem) {
+                if (!wakeupUid.isEmpty() && wakeupUid.equals(sender) && msg.contains(WAKEUP_PKG)) {
+                    lastWakeMarker = nowSec;
+                }
+                return null;
+            }
+            String matched = null;
+            if (msg.contains("Pkg=" + SPEECH_ASSIST_PKG) && msg.contains("LaunchedFromPackage=" + WAKEUP_PKG)) {
+                matched = "voice_atm_theme";
+            } else if (msg.contains("ACTIVATE_SPEECH_ASSIST") && msg.contains(SPEECH_ASSIST_PKG + "/.core.SpeechService")) {
+                String padded = msg + " ";
+                if (padded.contains("callingPackage: android ") || padded.contains("callingPackage: android,")) {
+                    matched = "power_speech_service";
+                }
+                long diff = nowSec - lastWakeMarker;
+                if ((!"power_speech_service".equals(matched) || nowSec >= powerPassthroughUntil)
+                        && lastWakeMarker > 0 && diff >= 0 && diff <= 2) {
+                    matched = "voice_speech_service";
+                }
+            } else if (msg.contains("PowerKey:onLongPress") || msg.contains("Detect long press KEYCODE_POWER")) {
+                lastWakeMarker = 0;
+                powerPassthroughUntil = nowSec + 2;
+                matched = "power_long_press";
+            } else if (!wakeupUid.isEmpty() && msg.contains(SPEECH_ASSIST_PKG) && msg.contains("from uid " + wakeupUid + " ")) {
+                matched = "voice_atm_uid";
+            } else if (msg.contains(WAKEUP_PKG)) {
+                lastWakeMarker = nowSec;
+            }
+            if (matched == null) return null;
+            lastWakeMarker = 0;
+            return new LogMatch(matched, matched.startsWith("voice_") ? "voice" : "power");
+        }
+    }
+
+    private static final class DaemonServer {
+        final File confFile, logFile, pidFile, stateDir, vdisplayStateFile, vdisplayStopFile, vdisplayLogFile;
+        final int myPid, myUid;
+        final Object dispatchLock = new Object();
+        final Object logLock = new Object();
+        final AtomicReference<VscreenSession> activeVscreen = new AtomicReference<>();
+        final AtomicReference<AtomicBoolean> activeMainFlowCancel = new AtomicReference<>();
+        volatile String wakeupUid;
+        volatile long confMtime = -1;
+        volatile RouteConfig cachedConfig = new RouteConfig();
+        volatile Process logcatProcess;
+        volatile Object ctrlServerSocket;
+        long lastVoiceTriggerSec = -10;
+        long lastPowerTriggerSec = -10;
+
+        DaemonServer(String confPath, String logPath, String pidPath, String stateDirPath, String wakeupUid) throws Exception {
+            this.confFile = new File(confPath);
+            this.logFile = new File(logPath);
+            this.pidFile = new File(pidPath);
+            this.stateDir = new File(stateDirPath);
+            this.vdisplayStateFile = new File(stateDir, "vdisplay.state");
+            this.vdisplayStopFile = new File(stateDir, "vdisplay.stop");
+            this.vdisplayLogFile = new File(stateDir, "vdisplay.log");
+            this.wakeupUid = wakeupUid == null ? "" : wakeupUid.trim();
+            Class<?> procCls = Class.forName("android.os.Process");
+            this.myPid = (Integer) procCls.getMethod("myPid").invoke(null);
+            this.myUid = (Integer) procCls.getMethod("myUid").invoke(null);
+        }
+
+        private long monoSec() {
+            try {
+                return (Long) Class.forName("android.os.SystemClock").getMethod("elapsedRealtime").invoke(null) / 1000L;
+            } catch (Throwable ignored) {
+                return TimeUnit.NANOSECONDS.toSeconds(System.nanoTime());
+            }
+        }
+
+        private void atomicWriteFile(File file, String content) {
+            try {
+                File parent = file.getParentFile();
+                if (parent != null) parent.mkdirs();
+                File tmp = new File(file.getAbsolutePath() + ".tmp." + myPid + "." + Thread.currentThread().getId());
+                Files.write(tmp.toPath(), content.getBytes(StandardCharsets.UTF_8));
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (Throwable ignored) {}
+        }
+
+        void logMain(String msg) {
+            synchronized (logLock) {
+                try {
+                    String ts = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date());
+                    String entry = "[" + ts + "] " + msg + "\n";
+                    try (FileOutputStream fos = new FileOutputStream(logFile, true)) {
+                        fos.write(entry.getBytes(StandardCharsets.UTF_8));
+                    }
+                    List<String> lines = Files.readAllLines(logFile.toPath(), StandardCharsets.UTF_8);
+                    if (lines.size() > 300) {
+                        List<String> tail = lines.subList(lines.size() - 150, lines.size());
+                        StringBuilder sb = new StringBuilder();
+                        for (String l : tail) sb.append(l).append('\n');
+                        atomicWriteFile(logFile, sb.toString());
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        private RouteConfig getConfig() {
+            long m = confFile.exists() ? confFile.lastModified() : -2;
+            if (m != confMtime) {
+                try {
+                    String text = confFile.exists() ? new String(Files.readAllBytes(confFile.toPath()), StandardCharsets.UTF_8) : "";
+                    cachedConfig = RouteConfig.parse(text);
+                    confMtime = m;
+                } catch (Throwable ignored) {}
+            }
+            return cachedConfig;
+        }
+
+        private String readWakeupUidIfNeeded() {
+            if (!wakeupUid.isEmpty()) return wakeupUid;
+            CommandResult r = execOut(() -> sStopRequested, nowMillis() + 1500, "cmd", "package", "list", "packages", "-U", WAKEUP_PKG);
+            if (r.ok()) {
+                for (String line : r.output.split("\n")) {
+                    if (line.startsWith("package:" + WAKEUP_PKG + " ")) {
+                        int idx = line.indexOf("uid:");
+                        if (idx > 0) {
+                            String uid = line.substring(idx + 4).trim().split("\\s+")[0];
+                            if (uid.matches("[0-9]+")) { wakeupUid = uid; break; }
+                        }
+                    }
+                }
+            }
+            return wakeupUid;
+        }
+
+        private boolean ensureAssistantRoleFast(String targetPkg) {
+            try {
+                Object role = getIRoleManager();
+                if (sRoleGetHolders != null) {
+                    Object list = sRoleGetHolders.invoke(role, ASSISTANT_ROLE, 0);
+                    if (list instanceof List && ((List<?>) list).contains(targetPkg)) return true;
+                }
+            } catch (Throwable ignored) {}
+            logMain("热切系统默认数字助理 -> " + targetPkg);
+            if (!execOut(() -> sStopRequested, nowMillis() + 1500, "cmd", "role", "add-role-holder", "--user", "0", ASSISTANT_ROLE, targetPkg).ok()) {
+                logMain("未确认默认数字助理：" + targetPkg);
+                return false;
+            }
+            long deadline = nowMillis() + 1500;
+            while (!sStopRequested && nowMillis() < deadline) {
+                try {
+                    Object role = getIRoleManager();
+                    if (sRoleGetHolders != null) {
+                        Object list = sRoleGetHolders.invoke(role, ASSISTANT_ROLE, 0);
+                        if (list instanceof List && ((List<?>) list).contains(targetPkg)) return true;
+                    }
+                } catch (Throwable ignored) {}
+                try { Thread.sleep(80); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+            }
+            return true;
+        }
+
+        private boolean invokeVoiceSessionFast(String targetPkg) {
+            if (!ensureAssistantRoleFast(targetPkg)) return false;
+            try {
+                Object vis = getIVoiceInteractionManagerService();
+                if (sVisShowSession != null) {
+                    boolean ok = Boolean.TRUE.equals(sVisShowSession.invoke(vis, null, null, VOICE_SESSION_FLAGS, null));
+                    if (ok) return true;
+                    logMain("原生 VoiceSession 未返回 true");
+                    return false;
+                }
+            } catch (Throwable ignored) {}
+            CommandResult r = execOut(() -> sStopRequested, nowMillis() + 3000,
+                    "service", "call", "voiceinteraction", "3", "null", "i32", "0", "i32", String.valueOf(VOICE_SESSION_FLAGS), "i32", "-1");
+            return r.ok() && r.output.contains("00000000 00000001");
+        }
+
+        private void cancelMainFlow() {
+            AtomicBoolean prev = activeMainFlowCancel.getAndSet(null);
+            if (prev != null) prev.set(true);
+        }
+
+        private String stopActiveVscreen() {
+            VscreenSession cur = activeVscreen.get();
+            if (cur == null || cur.cleaned.get()) return "VDISPLAY_IDLE";
+            cur.requestStop();
+            try { cur.finished.await(6600, TimeUnit.MILLISECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            activeVscreen.compareAndSet(cur, null);
+            return "HANGUP_UNCONFIRMED".equals(cur.reason) ? "VDISPLAY_STOP_UNCONFIRMED" : "VDISPLAY_STOPPED";
+        }
+
+        private long readTriggerTs(String kind) {
+            try {
+                File f = new File(stateDir, "last_trigger." + kind + ".ts");
+                if (!f.exists()) return -10;
+                String s = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim();
+                return s.matches("[0-9]+") ? Long.parseLong(s) : -10;
+            } catch (Throwable ignored) {
+                return -10;
+            }
+        }
+
+        private void writeTriggerTs(String kind, long sec) {
+            atomicWriteFile(new File(stateDir, "last_trigger." + kind + ".ts"), Long.toString(sec));
+        }
+
+        private void removeOwnedPidFile() {
+            try {
+                if (pidFile.exists() && new String(Files.readAllBytes(pidFile.toPath()), StandardCharsets.UTF_8)
+                        .trim().equals(String.valueOf(myPid))) {
+                    pidFile.delete();
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        private boolean handleTrigger(String reasonTag, String sourceKind, String explicitTarget) {
+            synchronized (dispatchLock) {
+                Object pm = null;
+                Object wl = null;
+                PerfBoost boost = null;
+                boolean transferredLocks = false;
+                try {
+                    // 第 0ms 立刻接牢 PARTIAL_WAKE_LOCK 与瞬时性能 Boost，彻底消灭息屏降频与休眠真空！
+                    try {
+                        pm = getIPowerManager();
+                        wl = acquirePartialWakeLock(pm);
+                        boost = new PerfBoost(pm);
+                        boost.engage(PERF_BOOST_MAX_MS);
+                    } catch (Throwable ignored) {}
+
+                    RouteConfig cfg = getConfig();
+                    String target = explicitTarget;
+                    String screenState = "any";
+                    if (target == null || target.isEmpty() || "voice".equals(target) || "power".equals(target)) {
+                        String kind = ("voice".equals(target) || "power".equals(target)) ? target : sourceKind;
+                        String u = "power".equals(kind) ? cfg.powerUnlocked : cfg.voiceUnlocked;
+                        String l = "power".equals(kind) ? cfg.powerLocked : cfg.voiceLocked;
+                        if (u.equals(l)) {
+                            target = u;
+                        } else if (isMainScreenUnlocked(() -> sStopRequested, nowMillis() + 800)) {
+                            screenState = "unlocked";
+                            target = u;
+                        } else {
+                            screenState = "locked";
+                            target = l;
+                        }
+                    } else {
+                        target = RouteConfig.normalizeTarget(target, "off");
+                    }
+                    if ("off".equals(target)) return true;
+
+                    logMain("命中 [" + reasonTag + ":" + screenState + "] -> 停止小布并拉起 " + target + " (delay=" + String.format(Locale.US, "%.2f", cfg.handoffDelay) + "s)");
+                    cancelMainFlow();
+
+                    if ("chatgpt_vscreen".equals(target)) {
+                        VscreenSession cur = activeVscreen.get();
+                        if (cur != null && !cur.cleaned.get()) {
+                            if (cur.inGracePeriod()) {
+                                forceStopPackageFast(SPEECH_ASSIST_PKG, () -> sStopRequested);
+                                logMain("虚拟屏建连中，忽略 8 秒保护期内的重复触发");
+                                return true;
+                            }
+                            forceStopPackageFast(SPEECH_ASSIST_PKG, () -> sStopRequested);
+                            logMain("再次触发 -> 结束虚拟屏（" + cur.state + "）");
+                            String stopRes = stopActiveVscreen();
+                            logMain("转发完成 (chatgpt_vscreen)");
+                            return !"VDISPLAY_STOP_UNCONFIRMED".equals(stopRes);
+                        }
+                        // 本进程已于 T+0ms 持有 WakeLock + PerfBoost，直接 4ms 秒杀小布释放麦克风，零休眠真空！
+                        forceStopPackageFast(SPEECH_ASSIST_PKG, () -> sStopRequested);
+                        final String vmode = "voice_xhigh".equals(cfg.voiceXhighMode) ? "voice_xhigh" : "app_xhigh";
+                        atomicWriteFile(vdisplayStopFile, "");
+                        int[] spec = resolveVirtualDisplaySpec(0, 0, 0);
+                        logMain("启动虚拟屏（" + spec[0] + "x" + spec[1] + "@" + spec[2] + ", " + vmode + ", 热引擎）");
+                        final VscreenSession next = new VscreenSession(vdisplayStateFile.getAbsolutePath(), vdisplayStopFile.getAbsolutePath());
+                        activeVscreen.set(next);
+                        final Object passWl = wl;
+                        final PerfBoost passBoost = boost;
+                        transferredLocks = true;
+                        Thread worker = new Thread(() -> {
+                            int rc = 1;
+                            try {
+                                rc = executeVscreenSession(next, vmode, spec[0], spec[1], spec[2], false, passWl, passBoost, false,
+                                        tMsg -> logMain("虚拟屏就绪（" + tMsg + "）"));
+                            } finally {
+                                activeVscreen.compareAndSet(next, null);
+                                if (rc != 0 && !"STOP_REQUESTED".equals(next.reason)
+                                        && !"HANDOFF_TO_MAIN_DISPLAY".equals(next.reason)
+                                        && !"VOICE_ENDED".equals(next.reason)) {
+                                    logMain("虚拟屏异常结束（reason=" + next.reason + "）");
+                                }
+                            }
+                        }, "b2c-vscreen-worker");
+                        worker.setDaemon(true);
+                        worker.start();
+                        // 等建屏 publish("STARTING")（实测 ~10ms），不卡主循环
+                        boolean openedOk = next.opened.await(2500, TimeUnit.MILLISECONDS) && next.display > 0;
+                        if (!openedOk) {
+                            logMain("转发失败 (chatgpt_vscreen)");
+                            return false;
+                        }
+                        logMain("转发完成 (chatgpt_vscreen)");
+                        return true;
+                    }
+
+                    // 切向非虚拟屏目标时先释放已有虚拟屏
+                    if ("VDISPLAY_STOP_UNCONFIRMED".equals(stopActiveVscreen())) {
+                        logMain("转发失败 (" + target + ")");
+                        return false;
+                    }
+                    forceStopPackageFast(SPEECH_ASSIST_PKG, () -> sStopRequested);
+                    long delayMs = Math.round(cfg.handoffDelay * 1000.0);
+                    if (delayMs > 0) Thread.sleep(delayMs);
+
+                    boolean ok = true;
+                    if ("chatgpt_session".equals(target)) {
+                        if (!invokeVoiceSessionFast(CHATGPT_PKG)) {
+                            ok = startChatGpt(0, VOICE_URL, () -> sStopRequested);
+                        }
+                    } else if ("gemini_session".equals(target)) {
+                        if (!invokeVoiceSessionFast(GOOGLE_ASSIST_PKG)) {
+                            ok = startActivityDirect(0, "com.google.android.apps.bard",
+                                    "com.google.android.apps.bard.shellapp.BardEntryPointActivity", null)
+                                    || execOut(() -> sStopRequested, "cmd", "activity", "start-activity", "-n", GEMINI_ENTRY_COMPONENT).ok();
+                        }
+                    } else if ("chatgpt_voice".equals(target)) {
+                        if ("off".equals(cfg.voiceXhighMode)) {
+                            ok = startChatGpt(0, VOICE_URL, () -> sStopRequested);
+                        } else {
+                            final boolean appMode = "app_xhigh".equals(cfg.voiceXhighMode);
+                            final AtomicBoolean flowCancel = new AtomicBoolean(false);
+                            activeMainFlowCancel.set(flowCancel);
+                            Thread worker = new Thread(() -> {
+                                int rc = runMainDisplayFlow(appMode, flowCancel::get, false);
+                                logMain("ChatGPT 全屏辅助操作结束（" + cfg.voiceXhighMode + ", rc=" + rc + "）");
+                            }, "b2c-main-xhigh");
+                            worker.setDaemon(true);
+                            worker.start();
+                        }
+                    }
+                    logMain((ok ? "转发完成 (" : "转发失败 (") + target + ")");
+                    return ok;
+                } catch (Throwable t) {
+                    logMain("转发异常：" + t);
+                    return false;
+                } finally {
+                    if (!transferredLocks) {
+                        if (boost != null) boost.release();
+                        releasePartialWakeLock(pm, wl);
+                    }
+                }
+            }
+        }
+
+        private void startCtrlSocket() {
+            Object boundServer = null;
+            Throwable lastErr = null;
+            for (int attempt = 0; attempt < 6; attempt++) {
+                try {
+                    Class<?> lssCls = Class.forName("android.net.LocalServerSocket");
+                    boundServer = lssCls.getConstructor(String.class).newInstance(CTRL_SOCKET_NAME);
+                    ctrlServerSocket = boundServer;
+                    lastErr = null;
+                    break;
+                } catch (Throwable e) {
+                    lastErr = e;
+                    try { Thread.sleep(100); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                }
+            }
+            if (boundServer == null) {
+                log("CTRL_SOCKET_BIND_ERR: " + lastErr);
+                return;
+            }
+            final Object server = boundServer;
+            Thread t = new Thread(() -> {
+                try {
+                    Class<?> lssCls = server.getClass();
+                    Method mAccept = lssCls.getMethod("accept");
+                    Class<?> lsCls = Class.forName("android.net.LocalSocket");
+                    Method mCreds = lsCls.getMethod("getPeerCredentials");
+                    Method mIn = lsCls.getMethod("getInputStream");
+                    Method mOut = lsCls.getMethod("getOutputStream");
+                    Method mClose = lsCls.getMethod("close");
+                    while (!sStopRequested) {
+                        Object client;
+                        try {
+                            client = mAccept.invoke(server);
+                        } catch (Throwable e) {
+                            if (sStopRequested) break;
+                            continue;
+                        }
+                        try {
+                            Object creds = mCreds.invoke(client);
+                            int peerUid = (Integer) creds.getClass().getMethod("getUid").invoke(creds);
+                            if (peerUid != myUid && peerUid != 0) continue;
+                            BufferedReader br = new BufferedReader(new InputStreamReader((InputStream) mIn.invoke(client), StandardCharsets.UTF_8));
+                            PrintWriter pw = new PrintWriter(new OutputStreamWriter((OutputStream) mOut.invoke(client), StandardCharsets.UTF_8), true);
+                            String cmdLine = br.readLine();
+                            if (cmdLine == null) continue;
+                            cmdLine = cmdLine.trim();
+                            if ("PING".equals(cmdLine)) {
+                                pw.println("PONG pid=" + myPid);
+                            } else if ("STOP_VDISPLAY".equals(cmdLine)) {
+                                String res = stopActiveVscreen();
+                                pw.println(res);
+                            } else if (cmdLine.startsWith("TEST ")) {
+                                String arg = cmdLine.substring(5).trim();
+                                boolean ok = handleTrigger("manual_test", "power".equals(arg) ? "power" : "voice", arg);
+                                pw.println(ok ? ("TEST_DONE (target=" + arg + ")") : ("ERR test_failed target=" + arg));
+                            } else if ("SHUTDOWN".equals(cmdLine)) {
+                                sStopRequested = true;
+                                cancelMainFlow();
+                                stopActiveVscreen();
+                                Process lp = logcatProcess;
+                                if (lp != null) lp.destroyForcibly();
+                                closeCtrlSocket();
+                                removeOwnedPidFile();
+                                pw.println("SHUTDOWN_OK");
+                                break;
+                            } else {
+                                pw.println("ERR unknown");
+                            }
+                        } catch (Throwable ignored) {
+                        } finally {
+                            try { mClose.invoke(client); } catch (Throwable ignored) {}
+                        }
+                    }
+                } catch (Throwable e) {
+                    log("CTRL_SOCKET_ERR: " + e);
+                } finally {
+                    closeCtrlSocket();
+                }
+            }, "b2c-ctrl-server");
+            t.setDaemon(true);
+            t.start();
+        }
+
+        private void closeCtrlSocket() {
+            Object s = ctrlServerSocket;
+            ctrlServerSocket = null;
+            if (s != null) {
+                try { s.getClass().getMethod("close").invoke(s); } catch (Throwable ignored) {}
+            }
+        }
+
+        int run() {
+            stateDir.mkdirs();
+            prewarmServices();
+            // 后台一次性预配置 PLAY_AUDIO 与 Doze 白名单，唤醒热路径 0 子进程开销！
+            Thread prep = new Thread(() -> {
+                execOut(() -> sStopRequested, nowMillis() + 3000, "cmd", "appops", "set", CHATGPT_PKG, "PLAY_AUDIO", "allow");
+                execOut(() -> sStopRequested, nowMillis() + 3000, "dumpsys", "deviceidle", "whitelist", "+" + CHATGPT_PKG);
+            }, "b2c-daemon-prep");
+            prep.setDaemon(true);
+            prep.start();
+
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                sStopRequested = true;
+                cancelMainFlow();
+                stopActiveVscreen();
+                Process lp = logcatProcess;
+                if (lp != null) lp.destroyForcibly();
+                closeCtrlSocket();
+                removeOwnedPidFile();
+                logMain("守护进程停止 (PID=" + myPid + ")");
+            }, "b2c-daemon-shutdown"));
+
+            ensureMainLooper();
+            startCtrlSocket();
+            atomicWriteFile(pidFile, String.valueOf(myPid));
+            readWakeupUidIfNeeded();
+            logMain("守护进程已启动 (PID=" + myPid + ", WAKEUP_UID=" + (wakeupUid.isEmpty() ? "unknown" : wakeupUid) + ", 常驻热引擎)");
+
+            while (!sStopRequested) {
+                readWakeupUidIfNeeded();
+                lastVoiceTriggerSec = readTriggerTs("voice");
+                lastPowerTriggerSec = readTriggerTs("power");
+                String nowStr = new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
+                String floor = nowStr.substring(0, nowStr.indexOf('.'));
+                LogMatcher matcher = new LogMatcher(wakeupUid, nowStr);
+                Process p = null;
+                try {
+                    p = new ProcessBuilder(
+                            "logcat", "-b", "system", "-b", "main", "-v", "uid",
+                            "-T", floor + ".000",
+                            "-s", "ActivityTaskManager:D", "ActivityManager:I",
+                            "PowerManagerService:I", "KEYLOG_SinglePowerKeyMonitor:V"
+                    ).redirectErrorStream(true).start();
+                    logcatProcess = p;
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while (!sStopRequested && (line = br.readLine()) != null) {
+                            long nowSec = monoSec();
+                            LogMatch m = matcher.match(line, nowSec);
+                            if (m == null) continue;
+                            long last = "voice".equals(m.sourceKind) ? lastVoiceTriggerSec : lastPowerTriggerSec;
+                            long elapsed = nowSec - last;
+                            if (elapsed >= 0 && elapsed < 3) continue;
+                            handleTrigger(m.reason, m.sourceKind, null);
+                            long doneSec = monoSec();
+                            if ("voice".equals(m.sourceKind)) lastVoiceTriggerSec = doneSec;
+                            else lastPowerTriggerSec = doneSec;
+                            writeTriggerTs(m.sourceKind, doneSec);
+                        }
+                    }
+                } catch (Throwable e) {
+                    if (!sStopRequested) log("DAEMON_LOGCAT_ERR: " + e);
+                } finally {
+                    logcatProcess = null;
+                    if (p != null) p.destroyForcibly();
+                }
+                if (!sStopRequested) {
+                    logMain("logcat 监听断开，1 秒后自动重连");
+                    try { Thread.sleep(1000); } catch (InterruptedException e) { break; }
+                }
+            }
+            return 0;
+        }
+    }
+
+    private static int runDaemonServer(String confFile, String logFile, String pidFile, String stateDir, String wakeupUid) {
+        try {
+            return new DaemonServer(confFile, logFile, pidFile, stateDir, wakeupUid).run();
+        } catch (Throwable e) {
+            log("DAEMON_FATAL: " + e);
+            return 1;
+        }
+    }
+
+    private static int runCtrlClient(String command) {
+        Object sock = null;
+        try {
+            Class<?> lsCls = Class.forName("android.net.LocalSocket");
+            Class<?> addrCls = Class.forName("android.net.LocalSocketAddress");
+            sock = lsCls.getConstructor().newInstance();
+            Object addr = addrCls.getConstructor(String.class).newInstance(CTRL_SOCKET_NAME);
+            lsCls.getMethod("connect", addrCls).invoke(sock, addr);
+            lsCls.getMethod("setSoTimeout", int.class).invoke(sock, 8000);
+            OutputStream os = (OutputStream) lsCls.getMethod("getOutputStream").invoke(sock);
+            os.write((command + "\n").getBytes(StandardCharsets.UTF_8));
+            os.flush();
+            BufferedReader br = new BufferedReader(new InputStreamReader(
+                    (InputStream) lsCls.getMethod("getInputStream").invoke(sock), StandardCharsets.UTF_8));
+            String resp = br.readLine();
+            if (resp != null) System.out.println(resp);
+            return resp != null && !resp.startsWith("ERR") ? 0 : 1;
+        } catch (Throwable e) {
+            return 1;
+        } finally {
+            if (sock != null) {
+                try { sock.getClass().getMethod("close").invoke(sock); } catch (Throwable ignored) {}
+            }
+        }
     }
 }
