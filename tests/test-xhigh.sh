@@ -176,11 +176,23 @@ echo "PASS: debounce persists from handoff completion across reconnect"
     is_helper_process 445 vscreen || fail "ps compatibility fallback failed"
 )
 
+(
+    VDISPLAY_DEX=$work_dir/fixture.dex
+    app_process64() { :; }
+    : > "$VDISPLAY_DEX"
+    reject helper_available
+    reject daemon_dex_ready
+    printf 'fixture\n' > "$VDISPLAY_DEX"
+    helper_available
+    daemon_dex_ready
+)
+
 is_running() { return 1; }
 is_helper_process() { [ "$1:$2" = 445:vscreen ]; }
 log_msg() { :; }
 get_wakeup_uid() { echo 10123; }
 helper_available() { return 1; }
+am() { assert_equal "$*" "force-stop com.heytap.speechassist"; }
 launch_chatgpt_session() { fallback=1; }
 clock_epoch=1000
 monotonic_seconds() { printf '%s\n' "$clock_epoch"; }
@@ -224,15 +236,19 @@ REASON=${4:-fixture}"
     reject stop_vdisplay 2>"$work_dir/stop.err"
     assert_equal "$sleeps:$(cat "$work_dir/stop.err")" 44:VDISPLAY_STOP_UNCONFIRMED
     read_vdisplay_state
-    assert_equal "$vstate:$vreason" ENDED:HANGUP_UNCONFIRMED
+    assert_equal "$vstate:$vreason" STOPPING:HANGUP_UNCONFIRMED
 )
+(
 write_state STARTING 0 7
 stop_vdisplay() { stopped=1; }
 stopped=0
 launch_chatgpt_vscreen
 assert_equal "$stopped" 0
 assert_equal "$(show_status | awk '/^VDISPLAY=/ {print}')" 'VDISPLAY=STARTING pid=445 display=0'
-write_state STARTING 0 8
+write_state STARTING 0 11
+launch_chatgpt_vscreen
+assert_equal "$stopped" 0
+write_state STARTING 0 12
 launch_chatgpt_vscreen
 assert_equal "$stopped" 1
 write_state ACTIVE 19 2
@@ -245,7 +261,24 @@ assert_equal "$(show_status | awk '/^VDISPLAY=/ {print}')" VDISPLAY=IDLE
 fallback=0
 launch_chatgpt_vscreen
 assert_equal "$fallback" 1
+)
 echo "PASS: virtual display state, startup grace, repeat-to-stop, fallback"
+
+(
+    is_helper_process() { [ "$1:$2" = 445:daemon ]; }
+    VDISPLAY_STOP_FILE=$work_dir/daemon.stop
+    write_state ACTIVE 19 1
+    for response_code in 1 124 137; do
+        daemon_ctrl() { return "$response_code"; }
+        assert_equal "$(stop_vdisplay 2>&1 || :)" VDISPLAY_STOP_UNCONFIRMED
+        [ ! -e "$VDISPLAY_STOP_FILE" ] || fail "ambiguous stop wrote a marker"
+    done
+    daemon_ctrl() { return 2; }
+    sleep() { write_state ENDED 20 2; }
+    assert_equal "$(stop_vdisplay 2>&1 || :)" VDISPLAY_STOP_UNCONFIRMED
+    assert_equal "$(cat "$VDISPLAY_STOP_FILE")" '445:19:999'
+)
+echo "PASS: DEX size, ambiguous control timeout and generation-scoped stop fallback"
 
 # Linux 的真实 flock、/proc 配合替身 logcat 验证 CLI 生命周期。
 if [ "$(uname -s)" = Linux ] && command -v flock >/dev/null 2>&1; then
@@ -317,6 +350,10 @@ EOF
         new_pid=$(cat "$test_root/breeno2chatgpt.pid")
         [ "$old_pid" != "$new_pid" ]
         : > "$test_root/vdisplay.dex"
+        sh "$daemon_script" test chatgpt_vscreen | grep -q '^TEST_DONE '
+        [ ! -e "$HELPER_CAPTURE" ] || fail "empty DEX launched app_process64"
+        : > "$SERVICE_CAPTURE"
+        printf 'fixture\n' > "$test_root/vdisplay.dex"
         sh "$daemon_script" test-xhigh | grep -q '^TEST_DONE '
         for wait_try in 1 2 3 4 5 6 7 8 9 10; do
             [ -s "$HELPER_CAPTURE" ] && break
@@ -324,7 +361,13 @@ EOF
         done
         helper_pid=$(cat "$HELPER_CAPTURE")
         sh "$daemon_script" stop | grep -q '^STOPPED '
-        if kill -0 "$helper_pid" 2>/dev/null; then fail "timeout left its helper alive"; fi
+        if kill -0 "$helper_pid" 2>/dev/null; then
+            helper_stat=$(ps -o stat= -p "$helper_pid" 2>/dev/null) || helper_stat=
+            case "$helper_stat" in
+                ''|Z*) ;; # WSL may retain an exited orphan as a zombie until PID 1 reaps it.
+                *) fail "timeout left its helper alive ($helper_stat)" ;;
+            esac
+        fi
         [ ! -e "$test_root/breeno2chatgpt.pid" ]
         sh "$daemon_script" status | grep -q '^STATUS=STOPPED '
         sh "$daemon_script" test chatgpt_session | grep -q '^TEST_DONE '

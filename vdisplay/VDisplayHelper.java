@@ -16,6 +16,8 @@ import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -34,7 +36,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class VDisplayHelper {
@@ -62,7 +66,7 @@ public class VDisplayHelper {
     private static final int ACTION_CANCEL = 3;
     private static final int TYPE_APPLICATION = 1;
     private static final long HANGUP_BUDGET_MS = 4400;
-    private static final long EFFORT_RECOVERY_MS = 1200;
+    private static final long FRESH_VOICE_WITHOUT_EFFORT_MS = 1800;
     private static final int INJECT_MODE_WAIT_FOR_FINISH = 2;
     private static final int ACTION_CLICK = 16;
 
@@ -118,9 +122,20 @@ public class VDisplayHelper {
         int cx() { return (left + right) / 2; }
         int cy() { return (top + bottom) / 2; }
         boolean valid() { return right > left && bottom > top; }
+        boolean contains(Box b) {
+            return left <= b.left && top <= b.top && right >= b.right && bottom >= b.bottom;
+        }
+        boolean intersectsScreen(int w, int h) {
+            return (w <= 0 || h <= 0) || (right > 0 && left < w && bottom > 0 && top < h);
+        }
     }
 
     static final class UiSnapshot {
+        boolean complete = true;
+        int windowId = -1;
+        long windowEpoch;
+        long contentSequence;
+        int visited;
         Box startBtn;
         Object startNode;
         Box newChatBtn;
@@ -131,13 +146,30 @@ public class VDisplayHelper {
         Box sliderBar;
         Box closeBtn;
         Object closeNode;
+        Box doneBtn;
+        Object doneNode;
         Box endBtn;
         Object endNode;
         String sliderLabelLevel = "";
         boolean inExistingChat;
+        boolean hasVoiceMarker;
+        boolean hasConfigTitle;
+        boolean hasReasoningEffortLabel;
+        boolean sawPro;
+        boolean conflictingEffort;
+        boolean voiceEnd;
+        boolean legacyEffort;
+        Object sliderXhighNode;
+        Box sliderXhighBox;
+        boolean multipleXhighChoices;
+        final boolean sameWindow(UiSnapshot other) {
+            return windowId == other.windowId && windowEpoch == other.windowEpoch;
+        }
 
-        boolean inVoice() { return hasEffortControls() || endBtn != null; }
+        boolean inVoice() { return hasEffortControls() || endBtn != null || hasVoiceMarker; }
         boolean hasEffortControls() { return effortBtn != null || sliderBar != null; }
+        boolean hasEffortConfigPanel() { return sliderBar == null && hasConfigTitle && hasReasoningEffortLabel; }
+        boolean showsPro() { return sawPro || "pro".equals(effortLevel) || "pro".equals(sliderLabelLevel); }
 
         void resolveSliderLabel(List<Box> boxes, List<String> levels) {
             if (sliderBar == null) return;
@@ -158,24 +190,116 @@ public class VDisplayHelper {
         }
     }
 
+    enum ScanMode { FULL, HOME, VOICE }
+
+    static final class UiaReflection {
+        final Method windows, displayWindows, root, active, type, layer, windowId, nodeWindowId;
+        final Method pkg, desc, text, enabled, visible, clickable, parent, action, count, child, bounds;
+        final Constructor<?> rect;
+        final Field left, top, right, bottom;
+
+        UiaReflection(Class<?> uia, Class<?> displays, Class<?> win, Class<?> node, Class<?> rectType)
+                throws ReflectiveOperationException {
+            windows = uia.getMethod("getWindowsOnAllDisplays");
+            displayWindows = displays.getMethod("get", int.class);
+            root = win.getMethod("getRoot");
+            active = win.getMethod("isActive");
+            type = win.getMethod("getType");
+            layer = win.getMethod("getLayer");
+            windowId = win.getMethod("getId");
+            pkg = node.getMethod("getPackageName");
+            desc = node.getMethod("getContentDescription");
+            text = node.getMethod("getText");
+            enabled = node.getMethod("isEnabled");
+            visible = node.getMethod("isVisibleToUser");
+            clickable = node.getMethod("isClickable");
+            parent = node.getMethod("getParent");
+            action = node.getMethod("performAction", int.class);
+            count = node.getMethod("getChildCount");
+            child = node.getMethod("getChild", int.class);
+            nodeWindowId = node.getMethod("getWindowId");
+            bounds = node.getMethod("getBoundsInScreen", rectType);
+            rect = rectType.getConstructor();
+            left = rectType.getField("left");
+            top = rectType.getField("top");
+            right = rectType.getField("right");
+            bottom = rectType.getField("bottom");
+        }
+    }
+
+    private static final class AndroidUiaReflection {
+        final UiaReflection scan;
+        final Constructor<?> handler, connection, automation;
+        final Method getLooper, quit, connect, disconnect, getInfo, setInfo, clearCache;
+        final Field flags;
+        final Class<?> listener;
+        final Method setListener, eventPkg, eventDisplay, eventType, eventWindow;
+
+        AndroidUiaReflection() throws ReflectiveOperationException {
+            Class<?> ht = Class.forName("android.os.HandlerThread");
+            Class<?> con = Class.forName("android.app.UiAutomationConnection");
+            Class<?> ui = Class.forName("android.app.UiAutomation");
+            Class<?> info = Class.forName("android.accessibilityservice.AccessibilityServiceInfo");
+            scan = new UiaReflection(ui, Class.forName("android.util.SparseArray"),
+                    Class.forName("android.view.accessibility.AccessibilityWindowInfo"),
+                    Class.forName("android.view.accessibility.AccessibilityNodeInfo"), Class.forName("android.graphics.Rect"));
+            handler = ht.getConstructor(String.class);
+            connection = con.getConstructor();
+            Constructor<?> found = null;
+            for (Constructor<?> candidate : ui.getDeclaredConstructors()) {
+                Class<?>[] params = candidate.getParameterTypes();
+                if (params.length == 2 && "android.os.Looper".equals(params[0].getName())
+                        && params[1].isAssignableFrom(con)) {
+                    candidate.setAccessible(true);
+                    found = candidate;
+                    break;
+                }
+            }
+            if (found == null) throw new NoSuchMethodException("UiAutomation constructor");
+            automation = found;
+            getLooper = ht.getMethod("getLooper");
+            quit = ht.getMethod("quitSafely");
+            Method withFlags = optionalMethod(ui, "connect", int.class);
+            connect = withFlags == null ? ui.getMethod("connect") : withFlags;
+            disconnect = ui.getMethod("disconnect");
+            getInfo = ui.getMethod("getServiceInfo");
+            setInfo = ui.getMethod("setServiceInfo", info);
+            clearCache = ui.getMethod("clearCache");
+            flags = info.getField("flags");
+            listener = Class.forName("android.app.UiAutomation$OnAccessibilityEventListener");
+            setListener = ui.getMethod("setOnAccessibilityEventListener", listener);
+            Class<?> event = Class.forName("android.view.accessibility.AccessibilityEvent");
+            eventPkg = event.getMethod("getPackageName");
+            eventDisplay = event.getMethod("getDisplayId");
+            eventType = event.getMethod("getEventType");
+            eventWindow = event.getMethod("getWindowId");
+        }
+
+        private static Method optionalMethod(Class<?> type, String name, Class<?>... params) {
+            try { return type.getMethod(name, params); }
+            catch (ReflectiveOperationException | SecurityException ignored) { return null; }
+        }
+
+    }
+
     static final class UiaSession {
-        Object handlerThread;
+        private static AndroidUiaReflection cachedAndroid;
+        private static synchronized AndroidUiaReflection androidReflection() throws ReflectiveOperationException {
+            if (cachedAndroid == null) cachedAndroid = new AndroidUiaReflection();
+            return cachedAndroid;
+        }
+
+        Thread handlerThread;
         Object uia;
-        Method mGetWindowsOnAllDisplays;
-        Method mWinGetRoot, mWinIsActive, mWinGetType, mWinGetLayer;
-        Method mGetPkg;
-        Method mGetDesc;
-        Method mGetText;
-        Method mIsEnabled;
-        Method mIsVisibleToUser;
-        Method mIsClickable;
-        Method mPerformAction;
-        Method mGetChildCount;
-        Method mGetChild;
-        Method mGetBounds;
-        Constructor<?> rectCtor;
-        Field fLeft, fTop, fRight, fBottom;
+        UiaReflection reflection;
+        private AndroidUiaReflection android;
         Object reusableRect;
+        volatile int targetDisplayId = -1;
+        volatile int targetWindowId = -1;
+        volatile long windowEpoch;
+        private boolean wideTree;
+        private UiSnapshot lastSnapshot;
+        private static final int WINDOW_EVENTS = 0x20 | 0x400000;
         final Object uiEventLock = new Object();
         volatile long uiEventSeq = 0;
 
@@ -200,71 +324,45 @@ public class VDisplayHelper {
 
         private void open() throws Exception {
             ensureMainLooper();
-
-            Class<?> htCls = Class.forName("android.os.HandlerThread");
-            handlerThread = htCls.getConstructor(String.class).newInstance("b2c-uia");
-            htCls.getMethod("start").invoke(handlerThread);
-            Object looper = htCls.getMethod("getLooper").invoke(handlerThread);
-
-            Object conn = Class.forName("android.app.UiAutomationConnection").getConstructor().newInstance();
-            Class<?> uiaCls = Class.forName("android.app.UiAutomation");
-            for (Constructor<?> c : uiaCls.getDeclaredConstructors()) {
-                c.setAccessible(true);
-                Class<?>[] pt = c.getParameterTypes();
-                if (pt.length == 2 && "android.os.Looper".equals(pt[0].getName())) {
-                    uia = c.newInstance(looper, conn);
-                    break;
-                }
-            }
-            if (uia == null) throw new IllegalStateException("UiAutomation constructor not found");
+            android = androidReflection();
+            reflection = android.scan;
+            handlerThread = (Thread) android.handler.newInstance("b2c-uia");
+            handlerThread.setPriority(Thread.MAX_PRIORITY);
+            handlerThread.start();
+            uia = android.automation.newInstance(android.getLooper.invoke(handlerThread), android.connection.newInstance());
 
             // FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES = 1，不干扰已有无障碍服务
-            try {
-                uiaCls.getMethod("connect", int.class).invoke(uia, 1);
-            } catch (NoSuchMethodException e) {
-                uiaCls.getMethod("connect").invoke(uia);
-            }
-            Object info = uiaCls.getMethod("getServiceInfo").invoke(uia);
-            if (info != null) {
-                Field fl = info.getClass().getField("flags");
-                // FLAG_RETRIEVE_INTERACTIVE_WINDOWS(64) | FLAG_INCLUDE_NOT_IMPORTANT_VIEWS(2)
-                fl.setInt(info, fl.getInt(info) | 64 | 2);
-                uiaCls.getMethod("setServiceInfo", info.getClass()).invoke(uia, info);
-            }
-
-            mGetWindowsOnAllDisplays = uiaCls.getMethod("getWindowsOnAllDisplays");
-            Class<?> winCls = Class.forName("android.view.accessibility.AccessibilityWindowInfo");
-            mWinGetRoot = winCls.getMethod("getRoot");
-            mWinIsActive = winCls.getMethod("isActive");
-            mWinGetType = winCls.getMethod("getType");
-            mWinGetLayer = winCls.getMethod("getLayer");
-            Class<?> nodeCls = Class.forName("android.view.accessibility.AccessibilityNodeInfo");
-            mGetPkg = nodeCls.getMethod("getPackageName");
-            mGetDesc = nodeCls.getMethod("getContentDescription");
-            mGetText = nodeCls.getMethod("getText");
-            mIsEnabled = nodeCls.getMethod("isEnabled");
-            mIsVisibleToUser = nodeCls.getMethod("isVisibleToUser");
-            mIsClickable = nodeCls.getMethod("isClickable");
-            mPerformAction = nodeCls.getMethod("performAction", int.class);
-            mGetChildCount = nodeCls.getMethod("getChildCount");
-            mGetChild = nodeCls.getMethod("getChild", int.class);
-            Class<?> rectCls = Class.forName("android.graphics.Rect");
-            mGetBounds = nodeCls.getMethod("getBoundsInScreen", rectCls);
-            rectCtor = rectCls.getConstructor();
-            fLeft = rectCls.getField("left");
-            fTop = rectCls.getField("top");
-            fRight = rectCls.getField("right");
-            fBottom = rectCls.getField("bottom");
-            reusableRect = rectCtor.newInstance();
-            attachEventListener(uiaCls);
+            if (android.connect.getParameterCount() == 1) android.connect.invoke(uia, 1);
+            else android.connect.invoke(uia);
+            configure(true);
+            reusableRect = reflection.rect.newInstance();
+            attachEventListener();
         }
 
-        private void attachEventListener(Class<?> uiaCls) {
-            try {
-                Class<?> listenerCls = Class.forName("android.app.UiAutomation$OnAccessibilityEventListener");
-                Class<?> eventCls = Class.forName("android.view.accessibility.AccessibilityEvent");
-                Method mEventPkg = eventCls.getMethod("getPackageName");
-                Object proxy = Proxy.newProxyInstance(listenerCls.getClassLoader(), new Class<?>[]{listenerCls}, (p, m, args) -> {
+        private void configure(boolean wide) throws Exception {
+            Object info = android.getInfo.invoke(uia);
+            if (info == null) throw new IllegalStateException("UiAutomation service info unavailable");
+            // 保留原有 flags 与默认 eventTypes（覆盖收窄 eventTypes 会导致 Android 关闭 AccessibilityCache，
+            // 使每次 getChild(i) 退化为跨进程同步 Binder IPC，单次遍历暴慢 10x+）；事件过滤在 listener 中完成。
+            int curFlags = android.flags.getInt(info);
+            int targetFlags = (curFlags & ~2) | 64 | (wide ? 2 : 0);
+            android.flags.setInt(info, targetFlags);
+            android.setInfo.invoke(uia, info);
+            Object applied = android.getInfo.invoke(uia);
+            if (applied == null || (android.flags.getInt(applied) & 66) != (64 | (wide ? 2 : 0))) {
+                throw new IllegalStateException("UiAutomation flags were not applied");
+            }
+            wideTree = wide;
+        }
+
+        static boolean eventOnTarget(int display, int window, int sourceDisplay, int sourceWindow) {
+            return display >= 0 && (sourceDisplay >= 0 ? sourceDisplay == display
+                    : window >= 0 && window == sourceWindow);
+        }
+
+        private void attachEventListener() throws Exception {
+            Class<?> listenerCls = android.listener;
+            Object proxy = Proxy.newProxyInstance(listenerCls.getClassLoader(), new Class<?>[]{listenerCls}, (p, m, args) -> {
                     switch (m.getName()) {
                         case "equals": return p == args[0];
                         case "hashCode": return System.identityHashCode(p);
@@ -273,9 +371,16 @@ public class VDisplayHelper {
                     }
                     if ("onAccessibilityEvent".equals(m.getName()) && args != null && args.length == 1 && args[0] != null) {
                         try {
-                            Object pkg = mEventPkg.invoke(args[0]);
-                            if (pkg != null && CHATGPT_PKG.contentEquals(pkg.toString())) {
+                            Object event = args[0];
+                            Object pkg = android.eventPkg.invoke(event);
+                            int type = (Integer) android.eventType.invoke(event);
+                            boolean windowEvent = (type & WINDOW_EVENTS) != 0;
+                            boolean contentEvent = (type & 0x800) != 0;
+                            if ((windowEvent || (contentEvent && CHATGPT_PKG.equals(String.valueOf(pkg))))
+                                    && eventOnTarget(targetDisplayId, targetWindowId,
+                                    (Integer) android.eventDisplay.invoke(event), (Integer) android.eventWindow.invoke(event))) {
                                 synchronized (uiEventLock) {
+                                    if (windowEvent) windowEpoch++;
                                     uiEventSeq++;
                                     uiEventLock.notifyAll();
                                 }
@@ -283,9 +388,8 @@ public class VDisplayHelper {
                         } catch (Throwable ignored) {}
                     }
                     return null;
-                });
-                uiaCls.getMethod("setOnAccessibilityEventListener", listenerCls).invoke(uia, proxy);
-            } catch (Throwable ignored) {}
+            });
+            android.setListener.invoke(uia, proxy);
         }
 
         void awaitUiEvent(long observedSeq, long maxMs, BooleanSupplier stopped) throws InterruptedException {
@@ -300,38 +404,60 @@ public class VDisplayHelper {
             }
         }
 
-        synchronized void close() {
+        synchronized boolean close() {
+            boolean closed = true;
             if (uia != null) {
-                try { uia.getClass().getMethod("disconnect").invoke(uia); } catch (Throwable ignored) {}
-                uia = null;
+                try { android.disconnect.invoke(uia); uia = null; }
+                catch (Exception e) { log("UIA_DISCONNECT_FAILED: " + e); closed = false; }
             }
             if (handlerThread != null) {
-                try { handlerThread.getClass().getMethod("quitSafely").invoke(handlerThread); } catch (Throwable ignored) {}
-                handlerThread = null;
+                try {
+                    android.quit.invoke(handlerThread);
+                    handlerThread.join(300);
+                    if (handlerThread.isAlive()) {
+                        try { handlerThread.getClass().getMethod("quit").invoke(handlerThread); } catch (Throwable ignored) {}
+                        handlerThread.join(250);
+                    }
+                    if (handlerThread.isAlive()) {
+                        log("UIA_THREAD_CLOSE_TIMEOUT");
+                        closed = false;
+                    } else handlerThread = null;
+                } catch (Exception e) {
+                    if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+                    log("UIA_THREAD_CLOSE_FAILED: " + e);
+                    closed = false;
+                }
             }
+            return closed;
         }
 
-        private List<?> windows(int displayId) throws Exception {
-            Object all = mGetWindowsOnAllDisplays.invoke(uia);
-            Object list = all.getClass().getMethod("get", int.class).invoke(all, displayId);
+        private List<?> windows(int displayId, FreshDiag diag) throws Exception {
+            long started = diag == null ? 0 : System.nanoTime();
+            Object all;
+            try {
+                all = reflection.windows.invoke(uia);
+            } finally {
+                if (diag != null) diag.winMax = Math.max(diag.winMax, System.nanoTime() - started);
+            }
+            Object list = reflection.displayWindows.invoke(all, displayId);
             return list instanceof List ? (List<?>) list : java.util.Collections.emptyList();
         }
 
         private boolean chatGptRoot(Object root) throws Exception {
-            return root != null && CHATGPT_PKG.contentEquals(String.valueOf(mGetPkg.invoke(root)));
+            return root != null && CHATGPT_PKG.contentEquals(String.valueOf(reflection.pkg.invoke(root)));
         }
 
         synchronized boolean chatGptFocusedOnMain() {
             try {
                 List<MainWindow> windows = new ArrayList<>();
-                for (Object window : windows(0)) {
+                for (Object window : windows(0, null)) {
                     try {
-                        int type = (Integer) mWinGetType.invoke(window);
+                        int type = (Integer) reflection.type.invoke(window);
                         // An IME can be focused while its application window stays active.
                         if (type != TYPE_APPLICATION) continue;
-                        boolean active = (Boolean) mWinIsActive.invoke(window);
-                        if (active) windows.add(new MainWindow(type, true, (Integer) mWinGetLayer.invoke(window),
-                                chatGptRoot(mWinGetRoot.invoke(window))));
+                        boolean active = (Boolean) reflection.active.invoke(window);
+                        if (active) windows.add(new MainWindow(type, true, (Integer) reflection.layer.invoke(window),
+                                chatGptRoot(reflection.root.invoke(window))));
                     } catch (Exception ignored) {}
                 }
                 return focusedChatGptWindow(windows);
@@ -339,114 +465,336 @@ public class VDisplayHelper {
             return false;
         }
 
-        synchronized boolean tapLiveEnd(int displayId, long deadline) {
+        synchronized boolean tapLiveEnd(int displayId, int ownerWindowId, long deadline) {
             if (Thread.currentThread().isInterrupted() || remainingMillis(deadline) == 0) return false;
-            UiSnapshot live = snapshot(displayId);
-            if (live.endBtn == null || Thread.currentThread().isInterrupted() || remainingMillis(deadline) == 0) return false;
+            UiSnapshot live = snapshot(displayId, ScanMode.FULL, 0, 0,
+                    () -> Thread.currentThread().isInterrupted() || remainingMillis(deadline) == 0);
+            if (!live.complete || live.windowId != ownerWindowId || live.startBtn != null || live.inExistingChat
+                    || live.endBtn == null || !(live.voiceEnd || live.hasVoiceMarker || live.hasEffortControls())
+                    || !stillCurrent(live, displayId) || Thread.currentThread().isInterrupted()
+                    || remainingMillis(deadline) == 0) return false;
             try {
-                // AccessibilityNodeInfo.ACTION_CLICK
-                if (Boolean.TRUE.equals(mPerformAction.invoke(live.endNode, 16))) return true;
+                if (Boolean.TRUE.equals(reflection.clickable.invoke(live.endNode))) {
+                    try { reflection.action.invoke(live.endNode, ACTION_CLICK); }
+                    catch (ReflectiveOperationException e) { log("HANGUP_CLICK_REPLY_UNKNOWN: " + e); }
+                    return true; // A false action reply can still mean the click was delivered.
+                }
+                BooleanSupplier allowed = () -> remainingMillis(deadline) > 0 && !Thread.currentThread().isInterrupted()
+                        && stillCurrent(live, displayId);
+                if (clickAncestor(live.endNode, live.endBtn, Math.max(200, live.endBtn.width() * 6),
+                        Math.max(200, live.endBtn.height() * 6), allowed, () -> stillCurrent(live, displayId)) != null) {
+                    return true;
+                }
+                return injectTap(displayId, live.endBtn.cx(), live.endBtn.cy(), allowed, deadline);
             } catch (Exception ignored) {}
-            return injectTap(displayId, live.endBtn.cx(), live.endBtn.cy(),
-                    () -> remainingMillis(deadline) > 0, deadline);
+            return false;
         }
 
-        synchronized UiSnapshot snapshot(int displayId) {
-            UiSnapshot snap = new UiSnapshot();
-            List<Box> labelBoxes = new ArrayList<>();
-            List<String> labelLevels = new ArrayList<>();
-            try {
-                List<?> wins = windows(displayId);
-                Object topAppRoot = null;
-                int topAppLayer = Integer.MIN_VALUE;
-                boolean topAppActive = false;
-                List<Object> extraRoots = new ArrayList<>();
-                for (Object window : wins) {
-                    try {
-                        int type = (Integer) mWinGetType.invoke(window);
-                        if (type != TYPE_APPLICATION) continue;
-                        Object root = mWinGetRoot.invoke(window);
-                        if (!chatGptRoot(root)) continue;
-                        boolean active = (Boolean) mWinIsActive.invoke(window);
-                        int layer = (Integer) mWinGetLayer.invoke(window);
-                        if (topAppRoot == null || (active && !topAppActive)
-                                || (active == topAppActive && layer > topAppLayer)) {
-                            topAppRoot = root;
-                            topAppLayer = layer;
-                            topAppActive = active;
-                        } else if (active && layer >= topAppLayer) {
-                            extraRoots.add(root);
-                        }
-                    } catch (Exception ignored) {}
+        private Object topWindow(int displayId, FreshDiag diag) throws Exception {
+            List<?> wins = windows(displayId, diag);
+            if (diag != null && diag.firstWin == -1 && !wins.isEmpty()) diag.firstWin = nowMillis() - diag.t0;
+            Object frontApp = null;
+            int frontLayer = Integer.MIN_VALUE, activeOtherLayer = Integer.MIN_VALUE;
+            int activeApps = 0;
+            boolean tied = false;
+            for (Object win : wins) {
+                int type = (Integer) reflection.type.invoke(win);
+                int layer = (Integer) reflection.layer.invoke(win);
+                boolean active = (Boolean) reflection.active.invoke(win);
+                if (type != TYPE_APPLICATION) {
+                    if (active && type != 2) activeOtherLayer = Math.max(activeOtherLayer, layer); // IME
+                    continue;
                 }
-                if (topAppRoot != null) walkNode(topAppRoot, snap, labelBoxes, labelLevels, 0);
-                for (Object extra : extraRoots) walkNode(extra, snap, labelBoxes, labelLevels, 0);
-            } catch (Exception ignored) {}
-            snap.resolveSliderLabel(labelBoxes, labelLevels);
+                if (active) activeApps++;
+                if (layer > frontLayer) {
+                    frontLayer = layer;
+                    frontApp = win;
+                    tied = false;
+                } else if (layer == frontLayer) tied = true;
+            }
+            if (frontApp == null || tied || activeOtherLayer >= frontLayer) return null;
+            if (displayId == 0) {
+                return activeApps == 1 && Boolean.TRUE.equals(reflection.active.invoke(frontApp)) ? frontApp : null;
+            }
+            if (activeApps > 1) return null;
+            if (activeApps == 1 && !Boolean.TRUE.equals(reflection.active.invoke(frontApp))) return null;
+            return frontApp;
+        }
+
+        private boolean stillCurrent(UiSnapshot snap, int displayId) {
+            if (snap == null || snap.windowId < 0) return false;
+            try {
+                Object top = topWindow(displayId, null);
+                return top != null && (Integer) reflection.windowId.invoke(top) == snap.windowId;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        synchronized UiSnapshot freshSnapshot(int displayId, ScanMode mode, int w, int h,
+                                              BooleanSupplier stopped, FreshDiag diag) {
+            try {
+                if (android != null) android.clearCache.invoke(uia);
+                return snapshot(displayId, mode, w, h, stopped, diag);
+            } catch (Exception e) {
+                log("UIA_FRESH_QUERY_FAILED: " + e);
+                return lastSnapshot = incompleteSnapshot();
+            }
+        }
+
+        synchronized UiSnapshot expandedSnapshot(int displayId, ScanMode mode, int w, int h,
+                                                 BooleanSupplier stopped, FreshDiag diag) {
+            try {
+                if (android != null) {
+                    if (!wideTree) configure(true);
+                    android.clearCache.invoke(uia);
+                }
+                return snapshot(displayId, mode, w, h, stopped, diag);
+            } catch (Exception e) {
+                log("UIA_EXPANDED_QUERY_FAILED: " + e);
+                return lastSnapshot = incompleteSnapshot();
+            }
+        }
+
+        private static UiSnapshot incompleteSnapshot() {
+            UiSnapshot snap = new UiSnapshot();
+            snap.complete = false;
             return snap;
         }
 
-        void walkNode(Object node, UiSnapshot snap, List<Box> labelBoxes, List<String> labelLevels, int depth) throws Exception {
-            if (node == null || depth > 128) return;
-            CharSequence descCs = (CharSequence) mGetDesc.invoke(node);
-            CharSequence txtCs = (CharSequence) mGetText.invoke(node);
-            if (descCs != null || txtCs != null) {
-                String desc = descCs == null ? "" : descCs.toString().trim();
-                String txt = txtCs == null ? "" : txtCs.toString().trim();
-                if (!desc.isEmpty() || !txt.isEmpty()) {
-                    CharSequence pkgCs = (CharSequence) mGetPkg.invoke(node);
-                    if (pkgCs != null && CHATGPT_PKG.equals(pkgCs.toString())
-                            && (Boolean) mIsVisibleToUser.invoke(node) && (Boolean) mIsEnabled.invoke(node)) {
-                        Box box = readBox(node);
-                        if (box.valid()) {
-                            String dl = desc.toLowerCase(Locale.ROOT);
-                            String tl = txt.toLowerCase(Locale.ROOT);
-                            if (dl.startsWith("调整强度") || dl.startsWith("adjust effort") || dl.startsWith("effort")) {
-                                snap.effortBtn = box;
-                                snap.effortNode = node;
-                                snap.effortLevel = parseLevel(dl);
-                            } else if (dl.equals("开始语音对话") || dl.equals("start voice")
-                                    || dl.equals("start voice conversation") || dl.equals("start voice mode")
-                                    || dl.equals("voice")) {
-                                snap.startBtn = box;
-                                snap.startNode = node;
-                            } else if (dl.equals("新聊天") || dl.equals("新建聊天") || dl.equals("new chat")) {
-                                snap.newChatBtn = box;
-                                snap.newChatNode = node;
-                                snap.inExistingChat = true;
-                            } else if (dl.startsWith("调整智能级别") || dl.startsWith("adjust intelligence")) {
-                                snap.sliderBar = box;
-                            } else if (dl.equals("关闭") || dl.equals("close")) {
-                                snap.closeBtn = box;
-                                snap.closeNode = node;
-                            } else if (snap.endBtn == null && (dl.equals("结束") || dl.equals("end")
-                                    || dl.equals("end voice") || dl.equals("end voice mode"))) {
-                                snap.endBtn = box;
-                                snap.endNode = node;
-                            } else if (dl.equals("编辑菜单") || dl.equals("edit menu")
-                                    || dl.equals("朗读") || dl.equals("read aloud")
-                                    || dl.equals("分享") || dl.equals("share")) {
-                                snap.inExistingChat = true;
-                            }
-                            if (isSliderLabelText(tl)) {
-                                labelBoxes.add(box);
-                                labelLevels.add(tl.replace('\u00a0', ' ').replace("extra-high", "extra high"));
-                            }
+        UiSnapshot snapshot(int displayId) {
+            return snapshot(displayId, ScanMode.FULL, 0, 0, null);
+        }
+
+        UiSnapshot snapshot(int displayId, ScanMode mode, int screenW, int screenH, BooleanSupplier stopped) {
+            return snapshot(displayId, mode, screenW, screenH, stopped, null);
+        }
+
+        synchronized UiSnapshot snapshot(int displayId, ScanMode mode, int screenW, int screenH,
+                                         BooleanSupplier stopped, FreshDiag diag) {
+            targetDisplayId = displayId;
+            long started = diag == null ? 0 : System.nanoTime();
+            long rootNs = -1;
+            UiSnapshot snap = new UiSnapshot();
+            lastSnapshot = snap;
+            snap.windowEpoch = windowEpoch;
+            snap.contentSequence = uiEventSeq;
+            long scanDeadline = nowMillis() + 1500;
+            BooleanSupplier mayStop = () -> nowMillis() >= scanDeadline
+                    || (stopped != null && stopped.getAsBoolean());
+            List<Box> labelBoxes = new ArrayList<>();
+            List<String> labelLevels = new ArrayList<>();
+            boolean walkedRoot = false;
+            try {
+                try {
+                    if (scanStopped(snap, mayStop)) return snap;
+                    Object top = topWindow(displayId, diag);
+                    if (top == null || scanStopped(snap, mayStop)) return lastSnapshot = incompleteSnapshot();
+                    snap.windowId = (Integer) reflection.windowId.invoke(top);
+                    targetWindowId = snap.windowId;
+                    long rootStart = diag == null ? 0 : System.nanoTime();
+                    Object root = reflection.root.invoke(top);
+                    if (diag != null) rootNs = System.nanoTime() - rootStart;
+                    if (chatGptRoot(root) && (Integer) reflection.nodeWindowId.invoke(root) == snap.windowId) {
+                        if (diag != null && diag.firstRoot == -1) diag.firstRoot = nowMillis() - diag.t0;
+                        long walkStart = diag == null ? 0 : System.nanoTime();
+                        try {
+                            walkNode(root, snap, labelBoxes, labelLevels, 0, mode, screenW, screenH, mayStop);
+                            walkedRoot = true;
+                        } finally {
+                            if (diag != null) diag.walkMax = Math.max(diag.walkMax, System.nanoTime() - walkStart);
                         }
-                    }
+                    } else snap.complete = false;
+                } catch (Exception ignored) {
+                    snap.complete = false;
+                    if (diag != null) diag.snapErr++;
                 }
-            }
-            int childCount = (Integer) mGetChildCount.invoke(node);
-            for (int i = 0; i < childCount; i++) {
-                Object child = mGetChild.invoke(node, i);
-                if (child != null) walkNode(child, snap, labelBoxes, labelLevels, depth + 1);
+                if (snap.complete && !stillCurrent(snap, displayId)) snap.complete = false;
+                scanStopped(snap, mayStop);
+                snap.resolveSliderLabel(labelBoxes, labelLevels);
+                return snap;
+            } finally {
+                if (diag != null) {
+                    long ended = System.nanoTime();
+                    diag.recordSnapshot(lastSnapshot, walkedRoot, ended, ended - started, rootNs);
+                }
             }
         }
 
-        private Box readBox(Object node) throws Exception {
-            Object r = reusableRect != null ? reusableRect : (reusableRect = rectCtor.newInstance());
-            mGetBounds.invoke(node, r);
-            return new Box(fLeft.getInt(r), fTop.getInt(r), fRight.getInt(r), fBottom.getInt(r));
+        void walkNode(Object node, UiSnapshot snap, List<Box> labelBoxes, List<String> labelLevels, int depth) throws Exception {
+            walkNode(node, snap, labelBoxes, labelLevels, depth, ScanMode.FULL, 0, 0, null);
+        }
+
+        private static boolean scanStopped(UiSnapshot snap, BooleanSupplier stopped) {
+            if (stopped == null || !stopped.getAsBoolean()) return false;
+            snap.complete = false;
+            return true;
+        }
+
+        private static boolean scanVeto(UiSnapshot snap, ScanMode mode) {
+            return (mode == ScanMode.HOME && snap.inVoice()) || (mode == ScanMode.VOICE && snap.showsPro());
+        }
+
+        void walkNode(Object node, UiSnapshot snap, List<Box> labelBoxes, List<String> labelLevels, int depth,
+                      ScanMode mode, int screenW, int screenH, BooleanSupplier stopped) throws Exception {
+            if (scanStopped(snap, stopped)) return;
+            if (node == null || depth > 128 || ++snap.visited > 1600
+                    || (snap.windowId >= 0 && (Integer) reflection.nodeWindowId.invoke(node) != snap.windowId)) {
+                snap.complete = false;
+                return;
+            }
+
+            String desc = normalizedLabel(reflection.desc.invoke(node));
+            String text = normalizedLabel(reflection.text.invoke(node));
+            Marker fromDesc = descMarker(desc);
+            Marker fromText = textMarker(text);
+            if ((fromDesc != Marker.NONE || fromText != Marker.NONE) && chatGptRoot(node)
+                    && (Boolean) reflection.visible.invoke(node)) {
+                // A visible old-chat marker vetoes the homepage even if its geometry is stale.
+                if (fromDesc == Marker.NEW_CHAT || fromDesc == Marker.OLD_CHAT) snap.inExistingChat = true;
+                readBounds(node);
+                Box box = boundsBox();
+                // Compose does not guarantee that an ancestor's bounds contain its descendants.
+                if (box.valid() && box.intersectsScreen(screenW, screenH)) {
+                    if (Boolean.TRUE.equals(reflection.enabled.invoke(node))) {
+                        recordMarker(snap, fromDesc, node, box, desc);
+                        recordMarker(snap, fromText, node, box, text);
+                        if (fromText == Marker.SLIDER_LABEL) {
+                            labelBoxes.add(box);
+                            labelLevels.add(text.replace('\u00a0', ' ').replace("extra-high", "extra high"));
+                            if ("xhigh".equals(parseLevel(text)) && Boolean.TRUE.equals(reflection.clickable.invoke(node))) {
+                                snap.multipleXhighChoices |= snap.sliderXhighNode != null;
+                                snap.sliderXhighNode = node;
+                                snap.sliderXhighBox = box;
+                            }
+                        }
+                    } else if (fromDesc == Marker.EFFORT && PRO_LABEL.matcher(desc).find()) {
+                        snap.sawPro = true;
+                    }
+                }
+            }
+            int childCount = (Integer) reflection.count.invoke(node);
+            for (int i = 0; i < childCount; i++) {
+                if (!snap.complete || scanStopped(snap, stopped)) break;
+                if (scanVeto(snap, mode)) {
+                    snap.complete = false;
+                    break;
+                }
+                Object child = reflection.child.invoke(node, i);
+                if (child == null) continue;
+                walkNode(child, snap, labelBoxes, labelLevels, depth + 1, mode, screenW, screenH, stopped);
+            }
+        }
+
+        private enum Marker { NONE, EFFORT, START, NEW_CHAT, SLIDER, CLOSE, END, VOICE, OLD_CHAT,
+            CONFIG, REASONING_EFFORT, DONE, SLIDER_LABEL }
+
+        private static String normalizedLabel(Object label) {
+            return label == null ? "" : label.toString().trim().toLowerCase(Locale.ROOT);
+        }
+
+        private static Marker descMarker(String desc) {
+            switch (desc) {
+                case "": return Marker.NONE;
+                case "开始语音对话": case "start voice": case "start voice conversation":
+                case "start voice mode": return Marker.START;
+                case "新聊天": case "新建聊天": case "new chat": return Marker.NEW_CHAT;
+                case "关闭": case "close": return Marker.CLOSE;
+                case "结束": case "end": case "结束语音": case "结束语音对话":
+                case "end voice": case "end voice mode": case "end voice conversation": return Marker.END;
+                case "关闭麦克风": case "开启麦克风": case "语音设置": case "切换专注模式":
+                case "mute microphone": case "unmute microphone": case "voice settings":
+                case "switch to focus mode": return Marker.VOICE;
+                case "编辑菜单": case "edit menu": case "朗读": case "read aloud":
+                case "分享": case "share": return Marker.OLD_CHAT;
+                default:
+                    if (desc.startsWith("调整智能级别") || desc.startsWith("adjust intelligence")) return Marker.SLIDER;
+                    return isNormalizedEffortDesc(desc) ? Marker.EFFORT : Marker.NONE;
+            }
+        }
+
+        private static Marker textMarker(String text) {
+            switch (text) {
+                case "配置": case "configuration": case "configure": return Marker.CONFIG;
+                case "推理强度": case "reasoning effort": return Marker.REASONING_EFFORT;
+                case "完成": case "done": return Marker.DONE;
+                default: return isSliderLabelText(text) ? Marker.SLIDER_LABEL : Marker.NONE;
+            }
+        }
+
+        private static void recordMarker(UiSnapshot snap, Marker marker, Object node, Box box, String label) {
+            switch (marker) {
+                case EFFORT:
+                    String level = parseEffortButtonLevel(label);
+                    if (snap.effortNode != null && !snap.effortLevel.equals(level)) snap.conflictingEffort = true;
+                    snap.sawPro |= "pro".equals(level);
+                    if (!"pro".equals(snap.effortLevel)) {
+                        snap.effortBtn = box;
+                        snap.effortNode = node;
+                        snap.effortLevel = level;
+                        snap.legacyEffort = label.startsWith("调整强度") || label.startsWith("adjust effort");
+                    }
+                    break;
+                case START:
+                    if (snap.startNode != null && snap.startNode != node) snap.complete = false;
+                    snap.startBtn = box; snap.startNode = node; break;
+                case NEW_CHAT:
+                    if (snap.newChatNode != null && snap.newChatNode != node) snap.complete = false;
+                    snap.newChatBtn = box; snap.newChatNode = node; snap.inExistingChat = true; break;
+                case SLIDER: snap.sliderBar = box; break;
+                case CLOSE: snap.closeBtn = box; snap.closeNode = node; break;
+                case END:
+                    boolean specific = label.contains("voice") || label.contains("语音");
+                    if (snap.endBtn == null || (specific && !snap.voiceEnd)) {
+                        snap.endBtn = box; snap.endNode = node; snap.voiceEnd = specific;
+                    } else if (specific == snap.voiceEnd && node != snap.endNode) snap.complete = false;
+                    break;
+                case VOICE: snap.hasVoiceMarker = true; break;
+                case OLD_CHAT: snap.inExistingChat = true; break;
+                case CONFIG: snap.hasConfigTitle = true; break;
+                case REASONING_EFFORT: snap.hasReasoningEffortLabel = true; break;
+                case DONE: snap.doneBtn = box; snap.doneNode = node; break;
+                default: break;
+            }
+        }
+
+        boolean clickAncestor(Object node, int screenWidth, int screenHeight) throws Exception {
+            readBounds(node);
+            return Boolean.TRUE.equals(clickAncestor(node, boundsBox(), screenWidth, screenHeight, () -> true, () -> true));
+        }
+
+        private Boolean clickAncestor(Object node, Box original, int screenWidth, int screenHeight,
+                                      BooleanSupplier allowed, BooleanSupplier sameWindow) throws Exception {
+            int win = (Integer) reflection.nodeWindowId.invoke(node);
+            for (int level = 1; level <= 5; level++) {
+                if (!allowed.getAsBoolean()) return null;
+                node = reflection.parent.invoke(node);
+                if (node == null || (Integer) reflection.nodeWindowId.invoke(node) != win || !chatGptRoot(node)) return null;
+                if (!Boolean.TRUE.equals(reflection.clickable.invoke(node))
+                        || !Boolean.TRUE.equals(reflection.enabled.invoke(node))
+                        || !Boolean.TRUE.equals(reflection.visible.invoke(node))) continue;
+                readBounds(node);
+                Box box = boundsBox();
+                if (box.valid() && box.contains(original) && box.width() <= Math.min(screenWidth * 0.8, original.width() * 3)
+                        && box.height() <= Math.min(screenHeight * 0.8, original.height() * 3)
+                        && box.cx() >= 0 && box.cx() < screenWidth && box.cy() >= 0 && box.cy() < screenHeight) {
+                    if (!allowed.getAsBoolean() || !sameWindow.getAsBoolean()) return null;
+                    try { return Boolean.TRUE.equals(reflection.action.invoke(node, ACTION_CLICK)); }
+                    catch (ReflectiveOperationException e) { return false; }
+                }
+            }
+            return null;
+        }
+
+        private void readBounds(Object node) throws Exception {
+            if (reusableRect == null) reusableRect = reflection.rect.newInstance();
+            reflection.bounds.invoke(node, reusableRect);
+        }
+
+        private Box boundsBox() throws IllegalAccessException {
+            Object r = reusableRect;
+            return new Box(reflection.left.getInt(r), reflection.top.getInt(r),
+                    reflection.right.getInt(r), reflection.bottom.getInt(r));
         }
     }
 
@@ -472,6 +820,35 @@ public class VDisplayHelper {
         return top != null && top.chatGpt;
     }
 
+    private static final Pattern EFFORT_FIELD = Pattern.compile("(?:强度|(?<![a-z])(?:effort|strength))\\s*[:：]",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern WORK_EFFORT = Pattern.compile(
+            "^\\s*(?:模型|model)\\s*[:：]\\s*gpt-6\\.2 sol\\s*[,，]\\s*(?:强度|effort|strength)\\s*[:：]\\s*(.+?)\\s*[.。]?\\s*$",
+            Pattern.CASE_INSENSITIVE);
+
+    static boolean isEffortButtonDesc(String desc) {
+        return desc != null && isNormalizedEffortDesc(desc.trim().toLowerCase(Locale.ROOT));
+    }
+
+    private static boolean isNormalizedEffortDesc(String low) {
+        return low.startsWith("调整强度") || low.startsWith("adjust effort") || low.startsWith("effort")
+                || ((low.indexOf(':') >= 0 || low.indexOf('：') >= 0) && EFFORT_FIELD.matcher(low).find());
+    }
+
+    static String parseEffortButtonLevel(String desc) {
+        if (desc == null) return "unknown";
+        if (PRO_LABEL.matcher(desc).find()) return "pro";
+        Matcher work = WORK_EFFORT.matcher(desc);
+        if (work.matches()) {
+            String value = work.group(1).trim();
+            return isSliderLabelText(value) ? parseLevel(value) : "unknown";
+        }
+        String legacy = desc.toLowerCase(Locale.ROOT).trim().replaceFirst(
+                "^(?:调整强度|adjust effort|effort)[.。:：]\\s*(?:已选择|selected\\s+)?\\s*", "")
+                .replaceFirst("[.。]$", "");
+        return isSliderLabelText(legacy) ? parseLevel(legacy) : "unknown";
+    }
+
     static String parseLevel(String s) {
         if (s == null || s.isEmpty()) return "unknown";
         String low = s.toLowerCase(Locale.ROOT).replace('\u00a0', ' ');
@@ -488,12 +865,14 @@ public class VDisplayHelper {
         return "unknown";
     }
 
-    private static final Pattern PRO_LABEL = Pattern.compile("(?<![a-z])pro(?![a-z])");
+    private static final Pattern PRO_LABEL = Pattern.compile("(?<![a-z])pro(?![a-z])", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SLIDER_LABEL = Pattern.compile(
+            "^([0-9]+(\\.[0-9]+)?\\s*)?(极高|pro|即时|低|中|高|instant|low|medium|standard|high|extra[ -]+high|xhigh)$");
 
     static boolean isSliderLabelText(String s) {
         if (s == null || s.isEmpty() || s.length() > 28) return false;
         String clean = s.replace('\u00a0', ' ').trim().toLowerCase(Locale.ROOT);
-        return clean.matches("^([0-9]+(\\.[0-9]+)?\\s*)?(极高|pro|即时|低|中|高|instant|low|medium|standard|high|extra[ -]+high|xhigh)$");
+        return SLIDER_LABEL.matcher(clean).matches();
     }
 
     public static void main(String[] args) {
@@ -556,17 +935,18 @@ public class VDisplayHelper {
     private static volatile Object sCachedVis;
     private static volatile Object sCachedRole;
     private static volatile Method sPmSetPowerMode;
+    private static volatile Method sPmSetPowerModeChecked;
     private static volatile Method sPmSetPowerBoost;
     private static volatile Method sAmForceStop;
     private static volatile Method sAmGetServices;
     private static volatile Method sAtmStartActivityAsUser;
+    private static volatile Method sAtmGetTasks;
     private static volatile Method sVisShowSession;
     private static volatile Method sVisGetActiveService;
     private static volatile Method sRoleGetHolders;
     private static volatile Method sWmIsKeyguardLocked;
     private static volatile Method sDmgGetDisplayInfo;
     private static volatile Field sDisplayInfoState;
-    private static volatile Field sRunningServiceField;
     private static volatile int[] sCachedHalfSpec;
 
     private static Object getDisplayManagerGlobal() throws Exception {
@@ -575,6 +955,13 @@ public class VDisplayHelper {
         sCachedDmg = dmgCls.getMethod("getInstance").invoke(null);
         sDmgGetDisplayInfo = dmgCls.getMethod("getDisplayInfo", int.class);
         return sCachedDmg;
+    }
+
+    private static int displayState(int displayId) throws Exception {
+        Object global = getDisplayManagerGlobal();
+        Object info = sDmgGetDisplayInfo.invoke(global, displayId);
+        if (sDisplayInfoState == null) sDisplayInfoState = info.getClass().getField("state");
+        return sDisplayInfoState.getInt(info);
     }
 
     private static Object getIDisplayManager() throws Exception {
@@ -597,6 +984,7 @@ public class VDisplayHelper {
         if (sCachedPm != null) return sCachedPm;
         Object pm = getBinderService("power", "android.os.IPowerManager$Stub");
         try { sPmSetPowerMode = pm.getClass().getMethod("setPowerMode", int.class, boolean.class); } catch (Throwable ignored) {}
+        try { sPmSetPowerModeChecked = pm.getClass().getMethod("setPowerModeChecked", int.class, boolean.class); } catch (Throwable ignored) {}
         try { sPmSetPowerBoost = pm.getClass().getMethod("setPowerBoost", int.class, int.class); } catch (Throwable ignored) {}
         sCachedPm = pm;
         return pm;
@@ -622,6 +1010,8 @@ public class VDisplayHelper {
     private static Object getIActivityTaskManager() throws Exception {
         if (sCachedAtm != null) return sCachedAtm;
         Object atm = getBinderService("activity_task", "android.app.IActivityTaskManager$Stub");
+        try { sAtmGetTasks = atm.getClass().getMethod("getTasks", int.class, boolean.class, boolean.class, int.class); }
+        catch (ReflectiveOperationException ignored) {}
         try {
             sAtmStartActivityAsUser = atm.getClass().getMethod("startActivityAsUser",
                     Class.forName("android.app.IApplicationThread"), String.class, String.class,
@@ -786,6 +1176,7 @@ public class VDisplayHelper {
         private static long sCurrentGen = 0;
         private static boolean sLaunchAttempted;
         private static boolean sFixedPerformanceAttempted;
+        private static boolean sInteractionAttempted;
         private static Object sPower = null;
         private static ScheduledFuture<?> sGuard = null;
 
@@ -799,17 +1190,18 @@ public class VDisplayHelper {
                     sGuard.cancel(false);
                     sGuard = null;
                 }
+                if (sPmSetPowerModeChecked != null || sPmSetPowerMode != null) {
+                    // An enable call can throw after the mode has changed.
+                    sLaunchAttempted = true;
+                    setMode(pm, POWER_MODE_LAUNCH, true);
+                    sFixedPerformanceAttempted = true;
+                    setMode(pm, POWER_MODE_FIXED_PERFORMANCE, true);
+                }
+                if (sPmSetPowerBoost != null) {
+                    sInteractionAttempted = true;
+                    setInteraction(pm, (int) Math.min(maxHoldMs, PERF_BOOST_MAX_MS));
+                }
                 try {
-                    if (sPmSetPowerMode != null) {
-                        // An enable call can throw after the mode has changed.
-                        sLaunchAttempted = true;
-                        sPmSetPowerMode.invoke(pm, POWER_MODE_LAUNCH, true);
-                        sFixedPerformanceAttempted = true;
-                        sPmSetPowerMode.invoke(pm, POWER_MODE_FIXED_PERFORMANCE, true);
-                    }
-                    if (sPmSetPowerBoost != null) {
-                        sPmSetPowerBoost.invoke(pm, POWER_BOOST_INTERACTION, (int) Math.min(maxHoldMs, 2500));
-                    }
                     sGuard = sBoostTimer.schedule(() -> release(gen), maxHoldMs, TimeUnit.MILLISECONDS);
                     return gen;
                 } catch (Throwable ignored) {
@@ -819,44 +1211,57 @@ public class VDisplayHelper {
             }
         }
 
-        static void release(long gen) {
-            if (gen <= 0) return;
+        static boolean release(long gen) {
+            if (gen <= 0) return true;
             synchronized (LOCK) {
-                if (gen != sCurrentGen) return;
-                forceReleaseLocked();
+                return gen != sCurrentGen || forceReleaseLocked();
             }
         }
 
-        static void forceReleaseAll() {
+        static boolean forceReleaseAll() {
             synchronized (LOCK) {
                 sCurrentGen++;
-                forceReleaseLocked();
+                return forceReleaseLocked();
             }
         }
 
-        private static void forceReleaseLocked() {
+        private static boolean setMode(Object power, int mode, boolean enabled) {
+            try {
+                Method method = sPmSetPowerModeChecked != null ? sPmSetPowerModeChecked : sPmSetPowerMode;
+                Object result = method.invoke(power, mode, enabled);
+                // 关闭模式时，系统若因模式已自动过期而返回 false（无异常），不应视为释放失败
+                if (!enabled) return true;
+                return !Boolean.FALSE.equals(result);
+            } catch (Exception e) { return false; }
+        }
+
+        private static void setInteraction(Object power, int durationMs) {
+            try { sPmSetPowerBoost.invoke(power, POWER_BOOST_INTERACTION, durationMs); }
+            catch (Throwable ignored) {}
+        }
+
+        private static boolean forceReleaseLocked() {
             if (sGuard != null) {
                 sGuard.cancel(false);
                 sGuard = null;
             }
-            if (sFixedPerformanceAttempted) {
-                sFixedPerformanceAttempted = false;
-                try { sPmSetPowerMode.invoke(sPower, POWER_MODE_FIXED_PERFORMANCE, false); }
-                catch (Throwable ignored) {}
+            if (sInteractionAttempted) {
+                sInteractionAttempted = false;
+                setInteraction(sPower, -1); // A negative duration cancels the timed hint.
             }
-            if (sLaunchAttempted) {
-                sLaunchAttempted = false;
-                try { sPmSetPowerMode.invoke(sPower, POWER_MODE_LAUNCH, false); }
-                catch (Throwable ignored) {}
-            }
-            sPower = null;
+            if (sFixedPerformanceAttempted) sFixedPerformanceAttempted = !setMode(sPower, POWER_MODE_FIXED_PERFORMANCE, false);
+            if (sLaunchAttempted) sLaunchAttempted = !setMode(sPower, POWER_MODE_LAUNCH, false);
+            boolean released = !sFixedPerformanceAttempted && !sLaunchAttempted;
+            if (released) sPower = null;
+            return released;
         }
     }
 
     private static boolean forceStopPackageFast(String pkg, BooleanSupplier stopped) {
+        if (stopped.getAsBoolean()) return false;
         try {
             Object am = getIActivityManager();
-            if (sAmForceStop != null) {
+            if (sAmForceStop != null && !stopped.getAsBoolean()) {
                 sAmForceStop.invoke(am, pkg, 0);
                 return true;
             }
@@ -878,16 +1283,17 @@ public class VDisplayHelper {
     private static Object createImageReader(int w, int h) throws Exception {
         return Class.forName("android.media.ImageReader")
                 .getMethod("newInstance", int.class, int.class, int.class, int.class)
-                .invoke(null, w, h, 1, 2);
+                .invoke(null, w, h, 1, 3);
     }
 
     private static Object getSurface(Object ir) throws Exception {
         return ir.getClass().getMethod("getSurface").invoke(ir);
     }
 
-    private static void closeImageReader(Object ir) {
-        if (ir == null) return;
-        try { ir.getClass().getMethod("close").invoke(ir); } catch (Throwable ignored) {}
+    private static boolean closeImageReader(Object ir) {
+        if (ir == null) return true;
+        try { ir.getClass().getMethod("close").invoke(ir); return true; }
+        catch (Exception e) { log("IMAGE_READER_CLOSE_FAILED: " + e); return false; }
     }
 
     private static long uptimeMillis() throws ReflectiveOperationException {
@@ -919,12 +1325,13 @@ public class VDisplayHelper {
                 String.class).invoke(idm, cfg, cb, null, "com.android.shell");
     }
 
-    private static void releaseVirtualDisplay(Object idm, Object cb) {
-        if (idm == null || cb == null) return;
+    private static boolean releaseVirtualDisplay(Object idm, Object cb) {
+        if (idm == null || cb == null) return true;
         try {
             idm.getClass().getMethod("releaseVirtualDisplay",
                     Class.forName("android.hardware.display.IVirtualDisplayCallback")).invoke(idm, cb);
-        } catch (Throwable ignored) {}
+            return true;
+        } catch (Exception e) { log("DISPLAY_RELEASE_FAILED: " + e); return false; }
     }
 
     private static Object acquirePartialWakeLock(Object pm) {
@@ -953,12 +1360,13 @@ public class VDisplayHelper {
         return null;
     }
 
-    private static void releasePartialWakeLock(Object pm, Object token) {
-        if (pm == null || token == null) return;
+    private static boolean releasePartialWakeLock(Object pm, Object token) {
+        if (pm == null || token == null) return true;
         try {
             pm.getClass().getMethod("releaseWakeLock", Class.forName("android.os.IBinder"), int.class)
                     .invoke(pm, token, 0);
-        } catch (Throwable ignored) {}
+            return true;
+        } catch (Exception e) { log("WAKELOCK_RELEASE_FAILED: " + e); return false; }
     }
 
     private static void wakeVirtualDisplay(Object pm, int displayId) {
@@ -1074,20 +1482,6 @@ public class VDisplayHelper {
         return Math.max(0, deadline - nowMillis());
     }
 
-    private static boolean awaitBounded(FutureTask<Boolean> task, long budget, String name) throws InterruptedException {
-        Thread worker = new Thread(task, name);
-        worker.setDaemon(true);
-        worker.start();
-        try {
-            return task.get(budget, TimeUnit.MILLISECONDS);
-        } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException e) {
-            log(name + ": " + e);
-            return false;
-        } finally {
-            task.cancel(true);
-        }
-    }
-
     private static CommandResult execOut(BooleanSupplier stopped, String... cmd) {
         return execOut(stopped, nowMillis() + 5000, cmd);
     }
@@ -1136,6 +1530,26 @@ public class VDisplayHelper {
 
     private static final int MAX_RUNNING_SERVICES = 2000;
 
+    private static final class RunningServiceFields {
+        static final Class<?> TYPE = type();
+        static final Field COMPONENT = field("service"), UID = field("uid"), PID = field("pid"),
+                FOREGROUND = field("foreground"), STARTED = field("started"), RESTARTING = field("restarting"),
+                ACTIVE_SINCE = field("activeSince");
+        private static Class<?> type() {
+            try { return Class.forName("android.app.ActivityManager$RunningServiceInfo"); }
+            catch (ClassNotFoundException e) { throw new IllegalStateException(e); }
+        }
+        private static Field field(String name) {
+            try { return TYPE.getField(name); }
+            catch (ReflectiveOperationException e) { throw new IllegalStateException(e); }
+        }
+    }
+
+    static boolean voiceServiceComponent(String value) {
+        return (CHATGPT_PKG + "/" + VOICE_SERVICE).equals(value)
+                || ("ComponentInfo{" + CHATGPT_PKG + "/" + VOICE_SERVICE + "}").equals(value);
+    }
+
     private static VoiceService voiceService(BooleanSupplier stopped) {
         return voiceService(stopped, nowMillis() + 1500, true);
     }
@@ -1145,6 +1559,20 @@ public class VDisplayHelper {
     }
 
     private static VoiceService voiceService(BooleanSupplier stopped, long deadline, boolean verifyInactive) {
+        return voiceService(stopped, deadline, verifyInactive, null);
+    }
+
+    static final class VoiceRun {
+        final int pid;
+        final long activeSince;
+        VoiceRun(int pid, long activeSince) { this.pid = pid; this.activeSince = activeSince; }
+        boolean sameRun(VoiceRun other) {
+            return other != null && pid == other.pid && activeSince == other.activeSince;
+        }
+    }
+
+    private static VoiceService voiceService(BooleanSupplier stopped, long deadline, boolean verifyInactive,
+                                             Consumer<VoiceRun> activeRun) {
         if (stopped.getAsBoolean() || remainingMillis(deadline) == 0) return VoiceService.UNKNOWN;
         try {
             Object am = getIActivityManager();
@@ -1152,22 +1580,32 @@ public class VDisplayHelper {
                 Object list = sAmGetServices.invoke(am, MAX_RUNNING_SERVICES, 0);
                 if (list instanceof List) {
                     List<?> items = (List<?>) list;
+                    boolean matching = false;
                     for (Object item : items) {
                         if (item == null) continue;
-                        if (sRunningServiceField == null) sRunningServiceField = item.getClass().getField("service");
-                        Object cn = sRunningServiceField.get(item);
-                        if (cn != null && cn.toString().contains(VOICE_SERVICE)) return VoiceService.ACTIVE;
+                        Object cn = RunningServiceFields.COMPONENT.get(item);
+                        if (!voiceServiceComponent(String.valueOf(cn)) || RunningServiceFields.UID.getInt(item) / 100000 != 0) continue;
+                        matching = true;
+                        int pid = RunningServiceFields.PID.getInt(item);
+                        if (pid > 0 && RunningServiceFields.FOREGROUND.getBoolean(item)
+                                && RunningServiceFields.STARTED.getBoolean(item)
+                                && RunningServiceFields.RESTARTING.getLong(item) == 0) {
+                            if (activeRun != null) activeRun.accept(new VoiceRun(pid, RunningServiceFields.ACTIVE_SINCE.getLong(item)));
+                            return VoiceService.ACTIVE;
+                        }
                     }
-                    if (!verifyInactive && !items.isEmpty() && items.size() < MAX_RUNNING_SERVICES) {
+                    if (matching || items.size() >= MAX_RUNNING_SERVICES) return VoiceService.UNKNOWN;
+                    if (!verifyInactive && !items.isEmpty()) {
                         return VoiceService.INACTIVE;
                     }
                 }
             }
         } catch (Throwable ignored) {}
+        if (!verifyInactive) return VoiceService.UNKNOWN;
         CommandResult result = execOut(stopped, deadline, "dumpsys", "-t", "1", "activity", "services", CHATGPT_PKG);
         if (!result.ok() || result.output.contains("DUMP TIMEOUT") || result.output.contains("Permission Denial")
                 || !result.output.contains("ACTIVITY MANAGER SERVICES")) return VoiceService.UNKNOWN;
-        return result.output.contains(VOICE_SERVICE) ? VoiceService.ACTIVE : VoiceService.INACTIVE;
+        return result.output.contains(VOICE_SERVICE) ? VoiceService.UNKNOWN : VoiceService.INACTIVE;
     }
 
     private static boolean isMainScreenUnlocked(BooleanSupplier stopped) {
@@ -1178,11 +1616,8 @@ public class VDisplayHelper {
         if (stopped.getAsBoolean() || remainingMillis(deadline) == 0) return false;
         boolean on;
         try {
-            Object global = getDisplayManagerGlobal();
-            Object info = sDmgGetDisplayInfo.invoke(global, 0);
-            if (sDisplayInfoState == null) sDisplayInfoState = info.getClass().getField("state");
             // android.view.Display.STATE_ON
-            on = sDisplayInfoState.getInt(info) == 2;
+            on = displayState(0) == 2;
         } catch (Exception ignored) {
             CommandResult display = execOut(stopped, deadline, "dumpsys", "-t", "1", "display");
             on = display.ok() && mainDisplayOn(display.output);
@@ -1235,11 +1670,6 @@ public class VDisplayHelper {
         return hidden;
     }
 
-    private static boolean mainChatGptFocused(BooleanSupplier stopped) {
-        CommandResult result = execOut(stopped, "dumpsys", "-t", "1", "window", "displays");
-        return result.ok() && mainChatGptFocused(result.output);
-    }
-
     static boolean mainChatGptFocused(String output) {
         boolean main = false;
         for (String line : output.split("\n")) {
@@ -1252,39 +1682,69 @@ public class VDisplayHelper {
         return false;
     }
 
+    enum TapResult { NOT_SUBMITTED, SUBMITTED, UNKNOWN }
+
     interface VoiceUi {
         UiSnapshot snapshot();
+        default UiSnapshot snapshot(ScanMode mode) { return snapshot(); }
+        default UiSnapshot recheckHome() { return snapshot(ScanMode.HOME); }
+        default VoiceService probeVoiceService() { return VoiceService.UNKNOWN; }
         boolean tap(int x, int y);
         default boolean tapNode(Object node, Box box) { return box != null && tap(box.cx(), box.cy()); }
+        default boolean tapChoice(Object node, Box box) { return tapNode(node, box); }
+        default TapResult startVoice(Object node, Box box) {
+            return tapNode(node, box) ? TapResult.SUBMITTED : TapResult.UNKNOWN;
+        }
         boolean stopped();
         long now();
         void pause(long milliseconds) throws InterruptedException;
         default long eventSeq() { return 0; }
         default void waitChange(long sinceSeq, long milliseconds) throws InterruptedException { pause(milliseconds); }
-        default VoiceUi forRecovery(long deadline) { return this; }
-        default boolean endVoice() { return VDisplayHelper.tap(this, snapshot().endBtn); }
     }
 
     private static final class AndroidVoiceUi implements VoiceUi {
         final UiaSession uia;
         final int display;
-        final Object power;
+        final int screenW, screenH;
         final BooleanSupplier stop;
         final long deadline;
+        FreshDiag freshDiag;
+        VoiceRun observedVoiceRun;
+        long nextExpandedScan;
 
-        AndroidVoiceUi(UiaSession uia, int display, Object power, BooleanSupplier stop) {
-            this(uia, display, power, stop, Long.MAX_VALUE);
-        }
-
-        AndroidVoiceUi(UiaSession uia, int display, Object power, BooleanSupplier stop, long deadline) {
+        AndroidVoiceUi(UiaSession uia, int display, int screenW, int screenH, BooleanSupplier stop, long deadline) {
             this.uia = uia;
             this.display = display;
-            this.power = power;
+            this.screenW = screenW;
+            this.screenH = screenH;
             this.stop = stop;
             this.deadline = deadline;
+            uia.targetDisplayId = display;
         }
 
-        public UiSnapshot snapshot() { return stopped() ? new UiSnapshot() : uia.snapshot(display); }
+        public UiSnapshot snapshot() { return snapshot(ScanMode.FULL); }
+        public UiSnapshot snapshot(ScanMode mode) {
+            UiSnapshot snap = uia.snapshot(display, mode, screenW, screenH, this::stopped, freshDiag);
+            boolean missing = mode == ScanMode.HOME ? snap.startBtn == null && snap.newChatBtn == null && !snap.inVoice()
+                    : snap.effortBtn == null && !snap.hasEffortControls() && !snap.showsPro();
+            if (snap.windowId >= 0 && missing && !stopped()) {
+                if (nextExpandedScan == 0) nextExpandedScan = now() + 1500;
+                if (now() >= nextExpandedScan) {
+                    nextExpandedScan = now() + 1500;
+                    return uia.expandedSnapshot(display, mode, screenW, screenH, this::stopped, freshDiag);
+                }
+            } else if (!missing) {
+                nextExpandedScan = 0;
+            }
+            return snap;
+        }
+        public UiSnapshot recheckHome() {
+            return uia.snapshot(display, ScanMode.HOME, screenW, screenH, this::stopped, freshDiag);
+        }
+        public VoiceService probeVoiceService() {
+            observedVoiceRun = null;
+            return voiceService(this::stopped, deadline, false, run -> observedVoiceRun = run);
+        }
         public boolean stopped() { return Thread.currentThread().isInterrupted() || stop.getAsBoolean() || now() >= deadline; }
         public long now() { return nowMillis(); }
         public long eventSeq() { return uia.uiEventSeq; }
@@ -1314,200 +1774,130 @@ public class VDisplayHelper {
         }
 
         public boolean tapNode(Object node, Box box) {
+            return dispatchNode(node, box, false) == TapResult.SUBMITTED;
+        }
+
+        public boolean tapChoice(Object node, Box box) {
+            return dispatchNode(node, box, true) == TapResult.SUBMITTED;
+        }
+
+        public TapResult startVoice(Object node, Box box) {
+            return dispatchNode(node, box, false);
+        }
+
+        private TapResult dispatchNode(Object node, Box box, boolean exactAction) {
             synchronized (uia) {
-                if (stopped()) return false;
-                if (node != null && uia.mIsClickable != null
-                        && (display > 0 || (isMainScreenUnlocked(stop, Math.min(deadline, now() + 2500))
-                        && uia.chatGptFocusedOnMain()))) {
-                    try {
-                        if (Boolean.TRUE.equals(uia.mIsClickable.invoke(node))
-                                && Boolean.TRUE.equals(uia.mPerformAction.invoke(node, ACTION_CLICK))) {
-                            return true;
-                        }
-                    } catch (Throwable ignored) {}
-                }
-            }
-            return box != null && tap(box.cx(), box.cy());
-        }
-
-        public VoiceUi forRecovery(long recoveryDeadline) {
-            return new AndroidVoiceUi(uia, display, power, NEVER_STOP, recoveryDeadline);
-        }
-
-        public boolean endVoice() {
-            if (display == 0 && (!isMainScreenUnlocked(this::stopped, deadline) || !uia.chatGptFocusedOnMain())) return false;
-            if (stopped() || !uia.tapLiveEnd(display, deadline)) return false;
-            while (!stopped()) {
-                if (voiceService(this::stopped, Math.min(deadline, now() + 500)) == VoiceService.INACTIVE) return true;
+                UiSnapshot origin = uia.lastSnapshot;
+                if (node == null || box == null || origin == null || !origin.complete) return TapResult.NOT_SUBMITTED;
+                long tapDeadline = Math.min(deadline, now() + 2500);
+                BooleanSupplier allowed = () -> !stopped() && uia.stillCurrent(origin, display)
+                        && (display > 0 || isMainScreenUnlocked(stop, tapDeadline));
                 try {
-                    pause(150);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return false;
-                }
+                    if ((Integer) uia.reflection.nodeWindowId.invoke(node) != origin.windowId || !allowed.getAsBoolean()) {
+                        return TapResult.NOT_SUBMITTED;
+                    }
+                    if (Boolean.TRUE.equals(uia.reflection.clickable.invoke(node))) {
+                        if (stopped()) return TapResult.NOT_SUBMITTED;
+                        try {
+                            return Boolean.TRUE.equals(uia.reflection.action.invoke(node, ACTION_CLICK))
+                                    ? TapResult.SUBMITTED : TapResult.UNKNOWN;
+                        } catch (ReflectiveOperationException e) {
+                            return TapResult.UNKNOWN;
+                        }
+                    }
+                    if (exactAction) return TapResult.NOT_SUBMITTED;
+                    int width = screenW, height = screenH;
+                    if (width <= 0 || height <= 0) {
+                        Object info = sDmgGetDisplayInfo.invoke(getDisplayManagerGlobal(), display);
+                        width = info.getClass().getField("logicalWidth").getInt(info);
+                        height = info.getClass().getField("logicalHeight").getInt(info);
+                    }
+                    Boolean ancestor = uia.clickAncestor(node, box, width, height,
+                            () -> !stopped() && uia.stillCurrent(origin, display), allowed);
+                    if (ancestor != null) return ancestor ? TapResult.SUBMITTED : TapResult.UNKNOWN;
+                    if (box.cx() < 0 || box.cx() >= width || box.cy() < 0 || box.cy() >= height || !allowed.getAsBoolean()) {
+                        return TapResult.NOT_SUBMITTED;
+                    }
+                    return injectTap(display, box.cx(), box.cy(), allowed, tapDeadline) ? TapResult.SUBMITTED : TapResult.UNKNOWN;
+                } catch (Exception e) { return TapResult.NOT_SUBMITTED; }
             }
-            return false;
         }
-    }
-
-    private static boolean tap(VoiceUi ui, Box box) {
-        return box != null && ui.tap(box.cx(), box.cy());
-    }
-
-    private static boolean tapSlider(VoiceUi ui, Box slider, int permille) {
-        return ui.tap(Math.round(slider.left + slider.width() * (permille / 1000.0f)), slider.cy());
     }
 
     static boolean closeSlider(VoiceUi ui, UiSnapshot snap) {
-        if (snap.closeBtn != null) return ui.tapNode(snap.closeNode, snap.closeBtn);
-        Box bar = snap.sliderBar;
-        return bar != null && ui.tap(bar.cx(), Math.max(120, Math.min(bar.top / 3, bar.top - 450)));
-    }
-
-    private static UiSnapshot awaitSlider(VoiceUi ui, long deadline) throws InterruptedException {
-        UiSnapshot snap = ui.snapshot();
-        while (!ui.stopped() && ui.now() < deadline && snap.sliderBar == null) {
-            ui.pause(80);
-            snap = ui.snapshot();
-        }
-        return snap;
-    }
-
-    private static final int SAFE_LOW_PERMILLE = 200;
-
-    static int nextSliderPosition(String level, int current) {
-        if ("pro".equals(level)) return current > 575 ? current - 50 : SAFE_LOW_PERMILLE;
-        if ("lower".equals(level) && current < 765) return Math.min(765, current + 40);
-        // Ambiguous or unavailable labels do not justify moving right toward Pro.
-        return current;
+        return snap.complete && snap.closeBtn != null && ui.tapNode(snap.closeNode, snap.closeBtn);
     }
 
     enum EffortResult { XHIGH, NOT_CONFIRMED, UNSAFE }
 
+    private static boolean confirmedXhigh(UiSnapshot snap) {
+        return snap.complete && snap.sliderBar == null && !snap.hasConfigTitle && !snap.hasReasoningEffortLabel
+                && "xhigh".equals(snap.effortLevel) && !snap.showsPro() && !snap.conflictingEffort
+                && snap.startBtn == null && !snap.inExistingChat;
+    }
+
     static EffortResult ensureVoiceEffortXhigh(VoiceUi ui, long timeoutMs) throws InterruptedException {
-        AtomicBoolean mayBePro = new AtomicBoolean();
-        boolean confirmed = false;
-        boolean restored = true;
-        try {
-            confirmed = adjustVoiceEffort(ui, timeoutMs, mayBePro);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw e;
-        } finally {
-            if (!confirmed && mayBePro.get()) restored = recoverEffort(ui);
+        return ensureVoiceEffortXhigh(ui, timeoutMs, null);
+    }
+
+    static EffortResult ensureVoiceEffortXhigh(VoiceUi ui, long timeoutMs, UiSnapshot initialSnap) throws InterruptedException {
+        return adjustVoiceEffort(ui, timeoutMs, initialSnap);
+    }
+
+    private static EffortResult adjustVoiceEffort(VoiceUi ui, long timeoutMs, UiSnapshot initialSnap)
+            throws InterruptedException {
+        long deadline = ui.now() + timeoutMs;
+        UiSnapshot snap = initialSnap == null ? ui.snapshot() : initialSnap;
+        boolean openedPanel = false, selected = false, closedPanel = false;
+        while (!ui.stopped() && ui.now() < deadline) {
+            if (snap.showsPro()) {
+                if (snap.hasEffortConfigPanel()) closeEffortConfig(ui, snap);
+                else if (snap.sliderBar != null) closeSlider(ui, snap);
+                log("EFFORT_PRO_UNCONFIRMED");
+                return EffortResult.UNSAFE;
+            }
+            if (confirmedXhigh(snap) && (initialSnap == null || snap.windowId == initialSnap.windowId)) {
+                log("EFFORT_CONFIRMED_XHIGH");
+                return EffortResult.XHIGH;
+            }
+            if (snap.complete) {
+                if (initialSnap != null && snap.windowId != initialSnap.windowId) break;
+                if (snap.hasEffortConfigPanel() || snap.sliderBar != null) {
+                    if (closedPanel) break;
+                    if (!selected && knownLegacyXhighChoice(snap)) {
+                        selected = true;
+                        ui.tapChoice(snap.sliderXhighNode, snap.sliderXhighBox);
+                    } else {
+                        closedPanel = true;
+                        if (snap.hasEffortConfigPanel()) closeEffortConfig(ui, snap);
+                        else closeSlider(ui, snap);
+                    }
+                } else if (snap.effortBtn != null) {
+                    if (openedPanel || closedPanel || !snap.legacyEffort || !"lower".equals(snap.effortLevel)) break;
+                    openedPanel = true;
+                    ui.tapNode(snap.effortNode, snap.effortBtn);
+                    ui.pause(160);
+                }
+            }
+            ui.pause(80);
+            if (ui.stopped() || ui.now() >= deadline) break;
+            snap = ui.snapshot();
         }
-        if (confirmed) return EffortResult.XHIGH;
-        if (!restored) return EffortResult.UNSAFE;
         log("EFFORT_XHIGH_UNCONFIRMED");
         return EffortResult.NOT_CONFIRMED;
     }
 
-    private static boolean adjustVoiceEffort(VoiceUi ui, long timeoutMs, AtomicBoolean mayBePro) throws InterruptedException {
-        long deadline = ui.now() + timeoutMs;
-        UiSnapshot snap = ui.snapshot();
-        if ("pro".equals(snap.effortLevel) || "pro".equals(snap.sliderLabelLevel)) mayBePro.set(true);
-        int position = 725;
-        for (int attempt = 0; attempt < 5 && !ui.stopped() && ui.now() < deadline; attempt++) {
-            while (!ui.stopped() && ui.now() < deadline && !snap.hasEffortControls()) {
-                ui.pause(80);
-                snap = ui.snapshot();
-            }
-            if (ui.stopped() || !snap.hasEffortControls()) break;
-            String selected = snap.sliderBar == null ? snap.effortLevel : snap.sliderLabelLevel;
-            if ("pro".equals(selected)) {
-                mayBePro.set(true);
-                position = nextSliderPosition(selected, position);
-                if (position == SAFE_LOW_PERMILLE) break;
-            }
-            if (snap.sliderBar == null) {
-                if ("xhigh".equals(selected)) {
-                    log("EFFORT_CONFIRMED_XHIGH");
-                    return true;
-                }
-                if (!ui.tapNode(snap.effortNode, snap.effortBtn)) break;
-                snap = awaitSlider(ui, Math.min(deadline, ui.now() + 1800));
-                if (snap.sliderBar == null) continue;
-                if ("pro".equals(snap.sliderLabelLevel) && !"pro".equals(selected)) {
-                    mayBePro.set(true);
-                    position = nextSliderPosition("pro", position);
-                    if (position == SAFE_LOW_PERMILLE) break;
-                }
-            }
-
-            if (!"xhigh".equals(snap.sliderLabelLevel)) {
-                // A changed layout can select Pro even if the injection reports failure.
-                mayBePro.set(true);
-                if (!tapSlider(ui, snap.sliderBar, position)) break;
-                ui.pause(160);
-                snap = ui.snapshot();
-            }
-            if (snap.sliderBar != null && "pro".equals(snap.sliderLabelLevel)) continue;
-            if (snap.sliderBar != null && "lower".equals(snap.sliderLabelLevel)) {
-                position = nextSliderPosition("lower", position);
-                continue;
-            }
-
-            // Multiple labels can be visible on the slider. Verify the actual selection on the dashboard.
-            if (snap.sliderBar != null && closeSlider(ui, snap)) {
-                long verify = Math.min(deadline, ui.now() + 1000);
-                while (!ui.stopped() && ui.now() < verify) {
-                    ui.pause(80);
-                    snap = ui.snapshot();
-                    if (snap.sliderBar == null && snap.effortBtn != null) break;
-                }
-            }
-            if (!ui.stopped() && snap.sliderBar == null && "xhigh".equals(snap.effortLevel)) {
-                log("EFFORT_CONFIRMED_XHIGH");
-                return true;
-            }
-            if (snap.sliderBar == null && "lower".equals(snap.effortLevel)) {
-                position = nextSliderPosition("lower", position);
-            }
-        }
-        return false;
+    private static boolean knownLegacyXhighChoice(UiSnapshot snap) {
+        return snap.sliderBar != null && snap.sliderXhighNode != null && !snap.multipleXhighChoices
+                && "lower".equals(snap.sliderLabelLevel) && !snap.hasConfigTitle && !snap.hasReasoningEffortLabel
+                && snap.sliderBar.contains(snap.sliderXhighBox);
     }
 
-    private static boolean recoverEffort(VoiceUi ui) throws InterruptedException {
-        boolean interrupted = Thread.interrupted();
-        long deadline = ui.now() + EFFORT_RECOVERY_MS;
-        VoiceUi recovery = ui.forRecovery(deadline);
-        FutureTask<Boolean> task = new FutureTask<>(() -> {
-            if (restoreSafeEffort(recovery, recovery.snapshot(), deadline - 350)) return true;
-            log(recovery.endVoice() ? "EFFORT_PRO_HANGUP" : "EFFORT_PRO_UNCONFIRMED");
-            // A hung up call must never become ACTIVE.
-            return false;
-        });
-        try {
-            return awaitBounded(task, EFFORT_RECOVERY_MS, "b2c-effort-recovery");
-        } finally {
-            if (interrupted) Thread.currentThread().interrupt();
-        }
-    }
-
-    private static boolean restoreSafeEffort(VoiceUi ui, UiSnapshot snap, long deadline) throws InterruptedException {
-        for (int attempt = 0; attempt < 2 && !ui.stopped() && ui.now() < deadline; attempt++) {
-            if (snap.sliderBar == null && "lower".equals(snap.effortLevel)) return true;
-            if (snap.sliderBar == null && tap(ui, snap.effortBtn)) {
-                snap = awaitSlider(ui, Math.min(deadline, ui.now() + 400));
-            }
-            if (snap.sliderBar != null && tapSlider(ui, snap.sliderBar, SAFE_LOW_PERMILLE)) {
-                ui.pause(220);
-                snap = ui.snapshot();
-                if (snap.sliderBar != null) {
-                    closeSlider(ui, snap);
-                    ui.pause(220);
-                    snap = ui.snapshot();
-                }
-                if (snap.sliderBar == null && "lower".equals(snap.effortLevel)) {
-                    log("EFFORT_RESTORED_SAFE_LOWER");
-                    return true;
-                }
-            } else {
-                ui.pause(110);
-                snap = ui.snapshot();
-            }
-        }
-        return false;
+    private static void closeEffortConfig(VoiceUi ui, UiSnapshot snap) {
+        if (!snap.complete) return;
+        boolean closeDispatched = snap.doneBtn != null ? ui.tapNode(snap.doneNode, snap.doneBtn)
+                : snap.closeBtn != null && ui.tapNode(snap.closeNode, snap.closeBtn);
+        log("EFFORT_CONFIG_PANEL: closeDispatched=" + closeDispatched);
     }
 
     private static boolean startActivityDirect(int display, String componentPkg, String componentCls, String viewUrl) {
@@ -1527,8 +1917,8 @@ public class VDisplayHelper {
                 Object comp = cnCls.getConstructor(String.class, String.class).newInstance(componentPkg, componentCls);
                 intentCls.getMethod("setComponent", cnCls).invoke(intent, comp);
             }
-            // FLAG_ACTIVITY_NEW_TASK (0x10000000) | FLAG_ACTIVITY_NO_ANIMATION (0x00010000)
-            intentCls.getMethod("addFlags", int.class).invoke(intent, display > 0 ? 0x10010000 : 0x10000000);
+            // NEW_TASK | MULTIPLE_TASK | EXCLUDE_FROM_RECENTS | NO_ANIMATION: 隔离主屏任务且不堆积最近任务卡片。
+            intentCls.getMethod("addFlags", int.class).invoke(intent, display > 0 ? 0x18810000 : 0x10000000);
             Object bundle = null;
             if (display > 0) {
                 Class<?> aoCls = Class.forName("android.app.ActivityOptions");
@@ -1538,7 +1928,7 @@ public class VDisplayHelper {
             }
             int rc = (Integer) sAtmStartActivityAsUser.invoke(atm, null, "com.android.shell", null,
                     intent, null, null, null, 0, 0, null, bundle, 0);
-            return rc >= 0;
+            return display > 0 ? rc == 0 : rc >= 0;
         } catch (Throwable ignored) {
             return false;
         }
@@ -1546,6 +1936,9 @@ public class VDisplayHelper {
 
     private static boolean startChatGpt(int display, String url, BooleanSupplier stopped) {
         if (stopped.getAsBoolean()) return false;
+        if (display > 0) return startActivityDirect(display, CHATGPT_PKG,
+                NEW_CHAT_URL.equals(url) ? CHATGPT_PKG + ".MainActivity" : null,
+                NEW_CHAT_URL.equals(url) ? null : url);
         if (NEW_CHAT_URL.equals(url)) {
             if (startActivityDirect(display, CHATGPT_PKG, CHATGPT_PKG + ".MainActivity", null)) return true;
             List<String> direct = new ArrayList<>(java.util.Arrays.asList("cmd", "activity", "start-activity"));
@@ -1572,88 +1965,173 @@ public class VDisplayHelper {
 
     private static final long FRESH_HOME_STABLE_MS = 180;
 
+    private static List<Integer> taskIds(int display, boolean onlyChatGpt) throws Exception {
+        Object atm = getIActivityTaskManager();
+        if (sAtmGetTasks == null) throw new IllegalStateException("Task inspection unavailable");
+        List<?> tasks = (List<?>) sAtmGetTasks.invoke(atm, 128, false, false, display);
+        if (tasks == null || tasks.size() >= 128) throw new IllegalStateException("Task inspection incomplete");
+        List<Integer> ids = new ArrayList<>();
+        for (Object task : tasks) {
+            Class<?> type = task.getClass();
+            if (display >= 0 && type.getField("displayId").getInt(task) != display) continue;
+            if (onlyChatGpt && (!chatGptComponent(type.getField("baseActivity").get(task))
+                    || !chatGptComponent(type.getField("topActivity").get(task)))) continue;
+            ids.add(type.getField("taskId").getInt(task));
+        }
+        return ids;
+    }
+
+    private static boolean chatGptComponent(Object component) throws ReflectiveOperationException {
+        return component != null && CHATGPT_PKG.equals(component.getClass().getMethod("getPackageName").invoke(component));
+    }
+
+    static int freshTaskId(List<Integer> previous, List<Integer> target) {
+        return target.size() == 1 && !previous.contains(target.get(0)) ? target.get(0) : -1;
+    }
+
     static boolean enterFreshChatVoice(VoiceUi ui, long timeoutMs, Runnable startingVoice) throws InterruptedException {
         return enterFreshChatVoice(ui, timeoutMs, startingVoice, null, null);
     }
 
     static boolean enterFreshChatVoice(VoiceUi ui, long timeoutMs, Runnable startingVoice,
                                        BooleanSupplier beforeTapStart, long[] stepTimesOut) throws InterruptedException {
+        return enterFreshChatVoice(ui, timeoutMs, startingVoice, beforeTapStart, stepTimesOut, null);
+    }
+
+    static boolean enterFreshChatVoice(VoiceUi ui, long timeoutMs, Runnable startingVoice,
+                                       BooleanSupplier beforeTapStart, long[] stepTimesOut,
+                                       FreshDiag diag) throws InterruptedException {
+        return enterFreshChatVoice(ui, timeoutMs, startingVoice, beforeTapStart, stepTimesOut, diag, null);
+    }
+
+    static boolean enterFreshChatVoice(VoiceUi ui, long timeoutMs, Runnable startingVoice,
+                                       BooleanSupplier beforeTapStart, long[] stepTimesOut,
+                                       FreshDiag diag, UiSnapshot[] lastVoiceSnapOut) throws InterruptedException {
         long deadline = ui.now() + timeoutMs;
-        boolean clickedStart = false;
+        boolean tapAttempted = false;
+        boolean ownsVoice = false;
+        UiSnapshot submittedFrom = null;
+        boolean sawHome = false;
         long retryAt = 0;
-        long homeSince = -1;
-        int homeFrames = 0;
-        while (!ui.stopped() && ui.now() < deadline) {
+        long voiceSince = -1;
+        UiSnapshot lastVoice = null;
+        UiSnapshot snap = new UiSnapshot();
+        long observeUntil = deadline;
+        while (!ui.stopped() && ui.now() < observeUntil) {
             long seqBefore = ui.eventSeq();
-            UiSnapshot snap = ui.snapshot();
-            long now = ui.now();
-            if (snap.newChatBtn != null || snap.inExistingChat) {
-                clickedStart = false;
-                homeSince = -1;
-                homeFrames = 0;
-                if (!snap.inVoice() && now >= retryAt && ui.tapNode(snap.newChatNode, snap.newChatBtn)) {
-                    retryAt = ui.now() + 500;
-                    ui.waitChange(ui.eventSeq(), 80);
-                    continue;
-                }
-            } else if (snap.inVoice()) {
-                homeSince = -1;
-                homeFrames = 0;
-                if (clickedStart && snap.hasEffortControls()) {
-                    if (stepTimesOut != null && stepTimesOut.length >= 3 && stepTimesOut[2] == 0) {
-                        stepTimesOut[2] = now;
-                    }
-                    return true;
-                }
-            } else {
-                if (snap.startBtn == null) {
-                    homeSince = -1;
-                    homeFrames = 0;
-                } else {
-                    if (homeSince < 0) {
-                        homeSince = now;
-                        if (stepTimesOut != null && stepTimesOut.length >= 1 && stepTimesOut[0] == 0) {
-                            stepTimesOut[0] = now;
-                        }
-                    }
-                    homeFrames++;
-                    long stableElapsed = now - homeSince;
-                    if (now >= retryAt && homeFrames >= 2 && stableElapsed >= FRESH_HOME_STABLE_MS) {
-                        if (beforeTapStart != null && !beforeTapStart.getAsBoolean()) {
-                            log("FRESH_BREENO_STOP_FAILED");
-                            return false;
-                        }
-                        if (ui.stopped()) return false;
-                        UiSnapshot latest = ui.snapshot();
-                        if (ui.stopped() || ui.now() >= deadline) return false;
-                        if (latest.newChatBtn != null || latest.inExistingChat || latest.inVoice() || latest.startBtn == null) {
-                            homeSince = -1;
-                            homeFrames = 0;
-                            continue;
-                        }
-                        startingVoice.run();
-                        if (stepTimesOut != null && stepTimesOut.length >= 2 && stepTimesOut[1] == 0) {
-                            stepTimesOut[1] = ui.now();
-                        }
-                        if (ui.tapNode(latest.startNode, latest.startBtn)) {
-                            clickedStart = true;
-                            homeSince = -1;
-                            homeFrames = 0;
-                            retryAt = ui.now() + 1400;
-                            ui.waitChange(ui.eventSeq(), 40);
-                            continue;
-                        }
-                    } else if (homeSince >= 0 && stableElapsed < FRESH_HOME_STABLE_MS) {
-                        long rem = FRESH_HOME_STABLE_MS - stableElapsed;
-                        ui.waitChange(seqBefore, Math.min(40, Math.max(10, rem)));
-                        continue;
-                    }
+            if (tapAttempted) {
+                VoiceService service = ui.probeVoiceService();
+                if (service == VoiceService.ACTIVE && diag != null && diag.tVoiceSvc == -1) {
+                    diag.tVoiceSvc = ui.now() - diag.t0;
                 }
             }
-            ui.waitChange(seqBefore, 40);
+            long scanStart = ui.now();
+            snap = ui.snapshot(tapAttempted ? ScanMode.VOICE : ScanMode.HOME);
+            long now = ui.now();
+            long scanTime = now - scanStart;
+            if (ui.stopped()) break;
+            if (tapAttempted) {
+                // A voice control on the launched display can prove a tap whose dispatch returned false.
+                boolean pro = snap.showsPro();
+                if (pro && diag != null) diag.sawPro = true;
+                if (pro && !snap.complete) {
+                    snap = ui.snapshot(ScanMode.FULL);
+                    if (ui.stopped()) break;
+                    now = ui.now();
+                }
+                boolean sameDisplayWindow = submittedFrom.windowId == snap.windowId;
+                if (sameDisplayWindow && snap.complete && snap.startBtn == null && !snap.inExistingChat
+                        && (snap.voiceEnd || snap.hasVoiceMarker || snap.hasEffortControls())) {
+                    if (lastVoiceSnapOut != null) lastVoiceSnapOut[0] = snap;
+                    if (!ownsVoice) {
+                        startingVoice.run();
+                        ownsVoice = true;
+                    }
+                    if (voiceSince < 0 && now < deadline) {
+                        voiceSince = now;
+                        observeUntil = Math.max(deadline, now + FRESH_VOICE_WITHOUT_EFFORT_MS + 80);
+                    }
+                    lastVoice = snap;
+                } else {
+                    voiceSince = -1;
+                    lastVoice = null;
+                }
+                if (pro) break;
+                if (voiceSince >= 0 && lastVoice != null
+                        && (lastVoice.hasEffortControls() || now - voiceSince >= FRESH_VOICE_WITHOUT_EFFORT_MS)) {
+                    if (stepTimesOut != null && stepTimesOut.length >= 3 && stepTimesOut[2] == 0) stepTimesOut[2] = now;
+                    if (lastVoiceSnapOut != null) lastVoiceSnapOut[0] = lastVoice;
+                    if (!lastVoice.hasEffortControls()) log("FRESH_VOICE_WITHOUT_EFFORT: voice UI observed");
+                    return true;
+                }
+            } else if (snap.newChatBtn != null) {
+                if (snap.complete && !snap.inVoice() && now < deadline && now >= retryAt) {
+                    ui.tapNode(snap.newChatNode, snap.newChatBtn);
+                    retryAt = ui.now() + 500;
+                    if (diag != null) {
+                        if (diag.newChatTaps == 0) diag.firstNewChatTap = now - diag.t0;
+                        diag.newChatTaps++;
+                    }
+                    if (scanTime > 80) ui.pause(80);
+                    else ui.waitChange(seqBefore, 80);
+                    continue;
+                }
+            } else if (cleanHome(snap)) {
+                UiSnapshot firstHome = snap;
+                long homeSince = now;
+                sawHome = true;
+                if (stepTimesOut != null && stepTimesOut.length >= 1 && stepTimesOut[0] == 0) stepTimesOut[0] = homeSince;
+                long readyAt = homeSince + FRESH_HOME_STABLE_MS;
+                ui.pause(Math.min(readyAt, deadline) - homeSince);
+                if (ui.stopped() || ui.now() >= deadline) break;
+                if (beforeTapStart != null && !beforeTapStart.getAsBoolean()) {
+                    log("FRESH_BREENO_STOP_FAILED");
+                    break;
+                }
+                if (ui.stopped() || ui.now() >= deadline) break;
+                long recheckStart = ui.now();
+                snap = ui.recheckHome();
+                if (ui.stopped() || ui.now() >= deadline) break;
+                if (!cleanHome(snap) || !firstHome.sameWindow(snap)) {
+                    if (ui.now() - recheckStart > 80) ui.pause(80);
+                    continue;
+                }
+
+                VoiceService serviceBeforeTap = ui.probeVoiceService();
+                if (ui.stopped() || ui.now() >= deadline) break;
+                if (serviceBeforeTap != VoiceService.INACTIVE) {
+                    log("FRESH_VOICE_BASELINE=" + serviceBeforeTap);
+                    break;
+                }
+                long tapStarted = ui.now();
+                TapResult tapResult = ui.startVoice(snap.startNode, snap.startBtn);
+                if (tapResult == TapResult.NOT_SUBMITTED) continue;
+                tapAttempted = true;
+                submittedFrom = snap;
+                if (diag != null) diag.tapAttempted = true;
+                if (stepTimesOut != null && stepTimesOut.length >= 2) stepTimesOut[1] = tapStarted;
+                if (diag != null) {
+                    diag.tapDone = ui.now() - diag.t0;
+                    diag.tapDispatched = tapResult == TapResult.SUBMITTED;
+                }
+                ui.pause(60);
+                continue;
+            }
+            if (tapAttempted && voiceSince >= 0) ui.pause(120);
+            else if (scanTime > 120) ui.pause(40);
+            else ui.waitChange(seqBefore, 35);
         }
-        if (!ui.stopped()) log("FRESH_VOICE_UNCONFIRMED: no verified new chat voice UI");
+        log("FRESH_VOICE_UNCONFIRMED: sawHome=" + sawHome + " tapAttempted=" + tapAttempted
+                + " startBtn=" + (snap.startBtn != null) + " endBtn=" + (snap.endBtn != null)
+                + " effortBtn=" + (snap.effortBtn != null) + " sliderBar=" + (snap.sliderBar != null)
+                + " inVoice=" + snap.inVoice() + " inExistingChat=" + snap.inExistingChat
+                + " stopped=" + ui.stopped());
         return false;
+    }
+
+    private static boolean cleanHome(UiSnapshot snap) {
+        return snap.complete && snap.startBtn != null && snap.newChatBtn == null
+                && !snap.inExistingChat && !snap.inVoice() && !snap.hasConfigTitle && !snap.hasReasoningEffortLabel;
     }
 
     private static int runMainDisplayFlow(boolean appMode) {
@@ -1661,7 +2139,8 @@ public class VDisplayHelper {
     }
 
     private static int runMainDisplayFlow(boolean appMode, BooleanSupplier externalStop, boolean installHook) {
-        BooleanSupplier stopped = () -> sStopRequested || externalStop.getAsBoolean();
+        AtomicBoolean finishing = new AtomicBoolean();
+        BooleanSupplier stopped = () -> sStopRequested || finishing.get() || externalStop.getAsBoolean();
         AtomicBoolean cleaned = new AtomicBoolean();
         CountDownLatch finished = new CountDownLatch(1);
         UiaSession[] session = new UiaSession[1];
@@ -1678,6 +2157,7 @@ public class VDisplayHelper {
             }, "b2c-main-cleanup"));
         }
         FutureTask<UiaSession> uiaTask = null;
+        Thread uiaThread = null;
         try {
             if (!isMainScreenUnlocked(stopped)) {
                 log("MAIN_LOCKED_FALLBACK_VOICE");
@@ -1694,34 +2174,44 @@ public class VDisplayHelper {
                 }
                 return connected;
             });
-            Thread uiaThread = new Thread(uiaTask, "b2c-main-uia-connect");
+            uiaThread = new Thread(uiaTask, "b2c-main-uia-connect");
             uiaThread.setDaemon(true);
             uiaThread.start();
             if (!startChatGpt(0, appMode ? NEW_CHAT_URL : VOICE_URL, stopped)) return 1;
             UiaSession automation = uiaTask.get();
-            VoiceUi ui = new AndroidVoiceUi(automation, 0, null, stopped);
-            if (appMode && !enterFreshChatVoice(ui, 8000, () -> {})) return 1;
-            return ensureVoiceEffortXhigh(ui, appMode ? 8000 : 10000) == EffortResult.XHIGH ? 0 : 1;
+            AndroidVoiceUi ui = new AndroidVoiceUi(automation, 0, 0, 0, stopped, Long.MAX_VALUE);
+            UiSnapshot[] lastVoice = new UiSnapshot[1];
+            FreshDiag diag = new FreshDiag(nowMillis());
+            boolean fresh = !appMode || enterFreshChatVoice(ui, 8000, () -> {}, null, null, diag, lastVoice);
+            VoiceRun ownedRun = ui.observedVoiceRun;
+            EffortResult effort = fresh ? ensureVoiceEffortXhigh(ui, appMode ? 8000 : 10000, lastVoice[0])
+                    : diag.sawPro ? EffortResult.UNSAFE : EffortResult.NOT_CONFIRMED;
+            if (effort == EffortResult.UNSAFE && appMode && lastVoice[0] != null && !stopped.getAsBoolean()
+                    && isMainScreenUnlocked(stopped) && ownedRun != null && ui.probeVoiceService() == VoiceService.ACTIVE
+                    && ownedRun.sameRun(ui.observedVoiceRun)) {
+                automation.tapLiveEnd(0, lastVoice[0].windowId, nowMillis() + 1200);
+            }
+            return effort == EffortResult.XHIGH ? 0 : 1;
         } catch (Exception e) {
             log("MAIN_FLOW_ERROR: " + e);
             return 1;
         } finally {
-            if (uiaTask != null) uiaTask.cancel(true);
+            finishing.set(true);
+            if (uiaThread != null) joinUiaConnect(uiaThread);
             try { cleanup.run(); } finally { finished.countDown(); }
         }
     }
 
     static boolean confirmHangup(Supplier<VoiceService> service, BooleanSupplier tapEnd,
                                  BooleanSupplier expired, long deadline) throws InterruptedException {
-        int attempts = 0;
+        boolean dispatched = false;
         long nextTap = 0;
         while (!expired.getAsBoolean()) {
             if (service.get() == VoiceService.INACTIVE) return !expired.getAsBoolean();
             if (expired.getAsBoolean()) break;
-            if (attempts < 2 && nowMillis() >= nextTap) {
-                boolean clicked = tapEnd.getAsBoolean();
-                attempts++;
-                nextTap = nowMillis() + (clicked ? 700 : 200);
+            if (!dispatched && nowMillis() >= nextTap) {
+                dispatched = tapEnd.getAsBoolean();
+                nextTap = nowMillis() + 200;
             }
             long pause = Math.min(150, remainingMillis(deadline));
             if (pause > 0) Thread.sleep(pause);
@@ -1730,7 +2220,8 @@ public class VDisplayHelper {
     }
 
     static String exitReason(String reason, boolean stopped, boolean signal) {
-        if (!"HANDOFF_TO_MAIN_DISPLAY".equals(reason) && stopped && !signal) return "STOP_REQUESTED";
+        if ("HANDOFF_TO_MAIN_DISPLAY".equals(reason) || "HANGUP_UNCONFIRMED".equals(reason)) return reason;
+        if (stopped && !signal) return "STOP_REQUESTED";
         return reason;
     }
 
@@ -1741,32 +2232,46 @@ public class VDisplayHelper {
     private static final class VscreenSession {
         final File stateFile, stopMarker;
         final int pid;
-        final long started;
+        final long startedMs, startedBootSec;
         final long generation;
         final BooleanSupplier stateWriteAllowed;
-        final AtomicBoolean cancelRequested = new AtomicBoolean();
+        final Object stateWriteLock;
+        final AtomicBoolean stopRequested = new AtomicBoolean();
+        final AtomicLong stopMarkerCheckAfter = new AtomicLong();
         final AtomicBoolean cleanupStarted = new AtomicBoolean();
+        final AtomicBoolean abandonUia = new AtomicBoolean();
         final CountDownLatch finished = new CountDownLatch(1);
-        final CountDownLatch opened = new CountDownLatch(1);
+        final CountDownLatch launchFinished = new CountDownLatch(1);
+        final CountDownLatch firstFrame = new CountDownLatch(1);
         Object dm, callback, power, wakeLock, reader, imageThread;
         long boostGen;
         UiaSession uia;
         int display = -1;
         volatile String state = "STARTING";
-        volatile boolean mayOwnVoice;
+        int ownedWindow = -1;
+        int launchedTask = -1;
+        VoiceRun ownedVoiceRun;
+        boolean voiceAttempted;
+        boolean resourcesReleased;
+        volatile boolean launchSucceeded;
+        volatile boolean monitorStopMarker;
+        volatile long firstFrameNanos;
         volatile String reason = "ERROR";
 
         VscreenSession(String statePath, String stopPath) throws Exception {
-            this(statePath, stopPath, 0, () -> true);
+            this(statePath, stopPath, 0, () -> true, new Object());
         }
 
-        VscreenSession(String statePath, String stopPath, long generation, BooleanSupplier stateWriteAllowed) throws Exception {
+        VscreenSession(String statePath, String stopPath, long generation, BooleanSupplier stateWriteAllowed,
+                       Object stateWriteLock) throws Exception {
             stateFile = new File(statePath).getAbsoluteFile();
             stopMarker = new File(stopPath);
             this.generation = generation;
             this.stateWriteAllowed = stateWriteAllowed == null ? () -> true : stateWriteAllowed;
+            this.stateWriteLock = stateWriteLock;
             pid = (Integer) Class.forName("android.os.Process").getMethod("myPid").invoke(null);
-            started = (Long) Class.forName("android.os.SystemClock").getMethod("elapsedRealtime").invoke(null) / 1000;
+            startedMs = nowMillis();
+            startedBootSec = (Long) Class.forName("android.os.SystemClock").getMethod("elapsedRealtime").invoke(null) / 1000;
         }
 
         synchronized void attachResources(Object pm, Object wl, long bg) {
@@ -1776,7 +2281,7 @@ public class VDisplayHelper {
         }
 
         void requestStop() {
-            cancelRequested.set(true);
+            stopRequested.set(true);
         }
 
         boolean isDone() {
@@ -1784,68 +2289,74 @@ public class VDisplayHelper {
         }
 
         boolean inGracePeriod() {
-            try {
-                long nowSec = (Long) Class.forName("android.os.SystemClock").getMethod("elapsedRealtime").invoke(null) / 1000;
-                long age = nowSec - started;
-                return "STARTING".equals(state) && age >= 0 && age < 8;
-            } catch (Throwable ignored) {
-                return false;
-            }
+            return "STARTING".equals(state)
+                    && (!launchSucceeded || "INITIALIZING".equals(reason) || nowMillis() - startedMs < 12_000L);
         }
 
         boolean stopped() {
-            if (sStopRequested || cancelRequested.get()) return true;
+            if (sStopRequested || stopRequested.get()) return true;
+            if (!monitorStopMarker) return false;
+            long now = nowMillis();
+            long checkAfter = stopMarkerCheckAfter.get();
+            if (now < checkAfter || !stopMarkerCheckAfter.compareAndSet(checkAfter, now + 150)) return false;
             try {
-                return stopMarker.exists() && new String(Files.readAllBytes(stopMarker.toPath()), StandardCharsets.UTF_8)
-                        .trim().equals(Integer.toString(pid));
-            } catch (IOException ignored) {
-                return false;
-            }
+                String expected = generation == 0 ? Integer.toString(pid) : pid + ":" + display + ":" + startedBootSec;
+                if (stopMarker.exists() && new String(Files.readAllBytes(stopMarker.toPath()), StandardCharsets.UTF_8)
+                        .trim().equals(expected)) requestStop();
+            } catch (IOException ignored) {}
+            return sStopRequested || stopRequested.get();
         }
 
         void publish(String nextState) throws IOException {
             state = nextState;
-            if (!stateWriteAllowed.getAsBoolean()) return;
-            File temporary = new File(stateFile + ".tmp." + pid + "." + generation + "." + Thread.currentThread().getId());
-            String contents = "STATE=" + nextState + "\nPID=" + pid + "\nDISPLAY=" + Math.max(display, 0)
-                    + "\nSTARTED=" + started + "\nREASON=" + reason + "\n";
-            Files.write(temporary.toPath(), contents.getBytes(StandardCharsets.UTF_8));
-            Files.move(temporary.toPath(), stateFile.toPath(), StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING);
+            synchronized (stateWriteLock) {
+                if (!stateWriteAllowed.getAsBoolean()) return;
+                File temporary = new File(stateFile + ".tmp." + pid + "." + generation + "." + Thread.currentThread().getId());
+                String contents = "STATE=" + nextState + "\nPID=" + pid + "\nDISPLAY=" + Math.max(display, 0)
+                        + "\nSTARTED=" + startedBootSec + "\nREASON=" + reason + "\n";
+                Files.write(temporary.toPath(), contents.getBytes(StandardCharsets.UTF_8));
+                Files.move(temporary.toPath(), stateFile.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
         }
 
-        synchronized void open(int w, int h, int dpi) throws Exception {
-            try {
-                if (stopped()) return;
-                reason = "INITIALIZING";
-                if (power == null) power = getIPowerManager();
-                if (wakeLock == null) wakeLock = acquirePartialWakeLock(power);
-                if (boostGen <= 0) boostGen = PerfController.engage(power, PERF_BOOST_MAX_MS);
-                publish("STARTING");
-                dm = getIDisplayManager();
-                callback = createCallback();
-                reader = createImageReader(w, h);
-                Class<?> ht = Class.forName("android.os.HandlerThread");
-                imageThread = ht.getConstructor(String.class).newInstance("b2c-image-drain");
-                ht.getMethod("start").invoke(imageThread);
-                Class<?> handler = Class.forName("android.os.Handler");
-                Object drainHandler = handler.getConstructor(Class.forName("android.os.Looper"))
-                        .newInstance(ht.getMethod("getLooper").invoke(imageThread));
-                drainImages(reader, drainHandler);
-                display = createVirtualDisplay(dm, callback, getSurface(reader), w, h, dpi);
-                if (display <= 0) throw new IllegalStateException("CREATE_FAILED display=" + display);
-                publish("STARTING");
-                wakeVirtualDisplay(power, display);
-            } finally {
-                opened.countDown();
+        synchronized void open(int w, int h, int dpi, FreshDiag diag) throws Exception {
+            if (stopped()) return;
+            reason = "INITIALIZING";
+            if (power == null) power = getIPowerManager();
+            if (wakeLock == null) wakeLock = acquirePartialWakeLock(power);
+            if (boostGen <= 0) boostGen = PerfController.engage(power, PERF_BOOST_MAX_MS);
+            dm = getIDisplayManager();
+            callback = createCallback();
+            reader = createImageReader(w, h);
+            Class<?> ht = Class.forName("android.os.HandlerThread");
+            imageThread = ht.getConstructor(String.class).newInstance("b2c-image-drain");
+            ((Thread) imageThread).setPriority(Thread.MAX_PRIORITY);
+            ht.getMethod("start").invoke(imageThread);
+            Class<?> handler = Class.forName("android.os.Handler");
+            Object drainHandler = handler.getConstructor(Class.forName("android.os.Looper"))
+                    .newInstance(ht.getMethod("getLooper").invoke(imageThread));
+            drainImages(reader, drainHandler, this, diag);
+            display = createVirtualDisplay(dm, callback, getSurface(reader), w, h, dpi);
+            if (display <= 0) throw new IllegalStateException("CREATE_FAILED display=" + display);
+            wakeVirtualDisplay(power, display);
+        }
+
+        synchronized boolean publishStarting(BooleanSupplier resetStopMarker) throws IOException {
+            if (cleanupStarted.get() || stopped()) return false;
+            if (resetStopMarker != null) {
+                if (!resetStopMarker.getAsBoolean()) throw new IOException("Failed to reset " + stopMarker);
             }
+            monitorStopMarker = true;
+            publish("STARTING");
+            return true;
         }
 
         UiaSession openUia() throws Exception {
             if (stopped() || cleanupStarted.get()) throw new InterruptedException("virtual display cancelled");
-            UiaSession connected = UiaSession.connect(this::stopped);
+            UiaSession connected = UiaSession.connect(() -> stopped() || abandonUia.get());
             synchronized (this) {
-                if (stopped() || cleanupStarted.get()) {
+                if (stopped() || cleanupStarted.get() || abandonUia.get()) {
                     connected.close();
                     throw new InterruptedException("virtual display cancelled");
                 }
@@ -1855,91 +2366,119 @@ public class VDisplayHelper {
         }
 
         synchronized boolean activate(EffortResult effort) throws IOException {
-            if (stopped() || cleanupStarted.get()) return false;
-            reason = effort == EffortResult.XHIGH ? "CONNECTED" : "EFFORT_XHIGH_UNCONFIRMED";
+            if (effort == EffortResult.UNSAFE || stopped() || cleanupStarted.get()) return false;
+            if (effort != EffortResult.XHIGH || ownedWindow < 0) return false;
+            reason = "CONNECTED";
             publish("ACTIVE");
-            if (uia != null) {
-                uia.close();
-                uia = null;
-            }
-            if (boostGen > 0) {
-                PerfController.release(boostGen);
-                boostGen = 0;
-            }
-            releasePartialWakeLock(power, wakeLock);
-            wakeLock = null;
+            releaseStartupResources();
             return true;
+        }
+
+        private boolean releaseStartupResources() {
+            if (uia != null && uia.close()) uia = null;
+            if (PerfController.release(boostGen)) boostGen = 0;
+            if (releasePartialWakeLock(power, wakeLock)) wakeLock = null;
+            return uia == null && boostGen == 0 && wakeLock == null;
+        }
+
+        int keepUnconfirmed(String why, FreshDiag diag, Consumer<String> diagSink, long[] freshSteps)
+                throws IOException, InterruptedException {
+            reason = why;
+            publish("STARTING");
+            releaseStartupResources();
+            emitFreshDiag(diag, diagSink, why, freshSteps);
+            return keepVscreenAlive(this);
         }
 
         private boolean hangup() throws InterruptedException {
             long deadline = nowMillis() + HANGUP_BUDGET_MS;
             BooleanSupplier expired = () -> Thread.currentThread().isInterrupted() || remainingMillis(deadline) == 0;
-            UiaSession[] automation = {uia};
-            uia = null;
-            FutureTask<Boolean> task = new FutureTask<>(() -> confirmHangup(
-                    () -> voiceService(expired, Math.min(deadline, nowMillis() + 850)),
+            VoiceRun[] observed = new VoiceRun[1];
+            long noEarlierThan = ownedVoiceRun == null ? nowMillis() + 600 : nowMillis();
+            return confirmHangup(
+                    () -> {
+                        observed[0] = null;
+                        VoiceService service = voiceService(expired, Math.min(deadline, nowMillis() + 850), true,
+                                run -> observed[0] = run);
+                        return service == VoiceService.INACTIVE && nowMillis() < noEarlierThan ? VoiceService.UNKNOWN : service;
+                    },
                     () -> {
                         try {
+                            if (ownedWindow < 0 || expired.getAsBoolean()) return false;
+                            if (ownedVoiceRun != null && observed[0] != null && !ownedVoiceRun.sameRun(observed[0])) return false;
+                            if (launchedTask > 0) {
+                                try {
+                                    List<Integer> curTasks = taskIds(display, true);
+                                    if (!curTasks.isEmpty() && !curTasks.contains(launchedTask)) return false;
+                                } catch (Exception ignored) {}
+                            }
+                            if (uia == null) uia = UiaSession.connect(expired);
                             if (expired.getAsBoolean()) return false;
-                            if (automation[0] == null) automation[0] = UiaSession.connect(expired);
-                            if (expired.getAsBoolean()) return false;
-                            return automation[0].tapLiveEnd(display, deadline);
+                            return uia.tapLiveEnd(display, ownedWindow, deadline);
                         } catch (Exception e) {
                             log("HANGUP_TAP_FAILED: " + e);
                             return false;
                         }
-                    }, expired, deadline)) {
-                @Override public void run() {
-                    try {
-                        super.run();
-                    } finally {
-                        if (automation[0] != null) automation[0].close();
-                    }
-                }
-            };
-            return awaitBounded(task, remainingMillis(deadline), "b2c-hangup");
+                    }, expired, deadline);
         }
 
         synchronized void cleanup(boolean shouldHangup) {
             if (!cleanupStarted.compareAndSet(false, true)) return;
             publishCleanup("STOPPING");
             try {
-                if (boostGen > 0) {
-                    PerfController.release(boostGen);
-                    boostGen = 0;
+                if (shouldHangup && display > 0 && voiceAttempted) {
+                    reason = hangupReason(reason, hangup());
                 }
-                if (shouldHangup && display > 0 && mayOwnVoice) reason = hangupReason(reason, hangup());
             } catch (Exception e) {
                 reason = "HANGUP_UNCONFIRMED";
                 log("HANGUP_ERROR: " + e);
             } finally {
-                if (uia != null) {
-                    uia.close();
-                    uia = null;
-                }
-                releaseVirtualDisplay(dm, callback);
-                closeImageReader(reader);
-                if (imageThread != null) {
-                    try { imageThread.getClass().getMethod("quitSafely").invoke(imageThread); }
-                    catch (Exception e) { log("IMAGE_THREAD_CLOSE_FAILED: " + e); }
-                }
-                if (boostGen > 0) {
-                    PerfController.release(boostGen);
-                    boostGen = 0;
-                }
-                releasePartialWakeLock(power, wakeLock);
-                wakeLock = null;
-                publishCleanup("ENDED");
-                log("RELEASED reason=" + reason);
+                releaseResources();
             }
         }
 
-        private void publishCleanup(String nextState) {
-            try { publish(nextState); } catch (IOException e) { log("STATE_WRITE_FAILED: " + e); }
+        synchronized void releaseResources() {
+            if (releaseVirtualDisplay(dm, callback)) callback = null;
+            if (closeImageReader(reader)) reader = null;
+            if (imageThread != null) {
+                try {
+                    imageThread.getClass().getMethod("quitSafely").invoke(imageThread);
+                    Thread thread = (Thread) imageThread;
+                    thread.join(300);
+                    if (thread.isAlive()) {
+                        try { imageThread.getClass().getMethod("quit").invoke(imageThread); } catch (Throwable ignored) {}
+                        thread.join(250);
+                    }
+                    if (!thread.isAlive()) imageThread = null;
+                    else log("IMAGE_THREAD_CLOSE_TIMEOUT");
+                } catch (Exception e) {
+                    if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+                    log("IMAGE_THREAD_CLOSE_FAILED: " + e);
+                }
+            }
+            boolean startupReleased = releaseStartupResources();
+            resourcesReleased = startupReleased && callback == null && reader == null && imageThread == null;
+            if (!resourcesReleased) {
+                log("RESOURCE_RELEASE_INCOMPLETE uia=" + (uia == null) + " boost=" + (boostGen == 0)
+                        + " wl=" + (wakeLock == null) + " cb=" + (callback == null)
+                        + " reader=" + (reader == null) + " img=" + (imageThread == null));
+                reason = "HANGUP_UNCONFIRMED";
+            }
+            if ("HANGUP_UNCONFIRMED".equals(reason)) publishCleanup("STOPPING");
+            else if (!publishCleanup("ENDED")) {
+                reason = "HANGUP_UNCONFIRMED";
+                publishCleanup("STOPPING");
+            }
+            if (resourcesReleased) log("RELEASED reason=" + reason);
+        }
+
+        private boolean publishCleanup(String nextState) {
+            try { publish(nextState); return true; }
+            catch (IOException e) { log("STATE_WRITE_FAILED: " + e); return false; }
         }
     }
 
-    private static void drainImages(Object reader, Object handler) throws Exception {
+    private static void drainImages(Object reader, Object handler, VscreenSession session, FreshDiag diag) throws Exception {
         Class<?> listener = Class.forName("android.media.ImageReader$OnImageAvailableListener");
         Method acquire = reader.getClass().getMethod("acquireLatestImage");
         Method close = Class.forName("android.media.Image").getMethod("close");
@@ -1948,17 +2487,23 @@ public class VDisplayHelper {
                 case "equals": return p == args[0];
                 case "hashCode": return System.identityHashCode(p);
                 case "toString": return "VDisplay ImageReader listener";
-                default: break;
+                case "onImageAvailable":
+                    try {
+                        Object image = acquire.invoke(reader);
+                        if (image != null) {
+                            if (session.firstFrameNanos == 0) {
+                                session.firstFrameNanos = System.nanoTime();
+                                diag.frame1 = TimeUnit.NANOSECONDS.toMillis(session.firstFrameNanos) - diag.t0;
+                                session.firstFrame.countDown();
+                            }
+                            close.invoke(image);
+                        }
+                    } catch (ReflectiveOperationException ignored) {
+                        // ImageReader can be closed while a callback is queued.
+                    }
+                    return null;
+                default: return null;
             }
-            if (m.getName().equals("onImageAvailable")) {
-                try {
-                    Object image = acquire.invoke(reader);
-                    if (image != null) close.invoke(image);
-                } catch (ReflectiveOperationException ignored) {
-                    // ImageReader can be closed while a callback is queued.
-                }
-            }
-            return null;
         });
         reader.getClass().getMethod("setOnImageAvailableListener", listener, Class.forName("android.os.Handler"))
                 .invoke(reader, proxy, handler);
@@ -1970,33 +2515,41 @@ public class VDisplayHelper {
             session = new VscreenSession(state, stop);
         } catch (Exception e) {
             log("SESSION_INIT_ERROR: " + e);
+            log(new FreshDiag(nowMillis()).format());
             return 1;
         }
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             sStopRequested = true;
             try {
-                if (session.finished.await(1250, TimeUnit.MILLISECONDS)) return;
+                if (!session.finished.await(6600, TimeUnit.MILLISECONDS)) log("VDISPLAY_STOP_UNCONFIRMED");
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
-            if (!"HANDOFF_TO_MAIN_DISPLAY".equals(session.reason) && !session.cleanupStarted.get()) session.reason = "SIGNAL";
-            session.cleanup(!"HANDOFF_TO_MAIN_DISPLAY".equals(session.reason));
-            PerfController.forceReleaseAll();
         }, "b2c-vscreen-cleanup"));
-        return executeVscreenSession(session, mode, w, h, dpi, testOnly, true, nowMillis(), false, 0, null);
+        return executeVscreenSession(session, mode, w, h, dpi, testOnly, true, nowMillis(), !testOnly, 0,
+                null, null, null);
     }
 
     private static int executeVscreenSession(VscreenSession session, String mode, int reqW, int reqH, int reqDpi,
                                              boolean testOnly, boolean ensureAppOps, long triggerStartMs,
                                              boolean stopBreenoAsync, long breenoDelayMs,
-                                             java.util.function.Consumer<String> timingSink) {
+                                             Consumer<String> timingSink, Consumer<String> diagSink,
+                                             BooleanSupplier resetStopMarker) {
         long t0 = triggerStartMs > 0 ? triggerStartMs : nowMillis();
+        FreshDiag diag = new FreshDiag(t0);
+        long[] freshSteps = new long[3];
         FutureTask<UiaSession> uiaTask = null;
+        Thread uiaThread = null;
         CountDownLatch breenoLatch = null;
         AtomicBoolean breenoOk = new AtomicBoolean();
         try {
+            uiaTask = new FutureTask<>(session::openUia);
+            uiaThread = new Thread(uiaTask, "b2c-vscreen-uia-connect");
+            uiaThread.setDaemon(true);
+            uiaThread.setPriority(Thread.MAX_PRIORITY);
+            uiaThread.start();
             int[] spec = resolveVirtualDisplaySpec(reqW, reqH, reqDpi);
-            session.open(spec[0], spec[1], spec[2]);
+            session.open(spec[0], spec[1], spec[2], diag);
             long tOpen = nowMillis() - t0;
             if (session.stopped()) return 0;
             int display = session.display;
@@ -2007,16 +2560,22 @@ public class VDisplayHelper {
                 appOpsThread.setDaemon(true);
                 appOpsThread.start();
             }
-            uiaTask = new FutureTask<>(session::openUia);
-            Thread uiaThread = new Thread(uiaTask, "b2c-vscreen-uia-connect");
-            uiaThread.setDaemon(true);
-            uiaThread.start();
             boolean appMode = !"voice_xhigh".equals(mode);
-            // /voice can start the service asynchronously, even during a stop request.
-            session.mayOwnVoice = !appMode;
-            if (!appMode && stopBreenoAsync) {
-                // /voice 直接拉起语音，需尽早并行杀小布释放麦克风。
-                breenoLatch = spawnAsyncStopBreeno(breenoDelayMs, session::stopped, breenoOk);
+            List<Integer> previousTasks = taskIds(-1, false);
+            if (!appMode) {
+                // /voice itself can start the microphone. The handoff has to precede launching it.
+                if (stopBreenoAsync) {
+                    if (breenoDelayMs > 0) Thread.sleep(breenoDelayMs);
+                    if (!forceStopPackageFast(SPEECH_ASSIST_PKG, session::stopped)) {
+                        session.reason = "FRESH_BREENO_STOP_FAILED";
+                        return 1;
+                    }
+                }
+                if (voiceService(session::stopped, nowMillis() + 100, false) != VoiceService.INACTIVE) {
+                    session.reason = "FRESH_VOICE_BASELINE_UNCONFIRMED";
+                    return 1;
+                }
+                session.voiceAttempted = true;
             }
             if (!startChatGpt(display, appMode ? NEW_CHAT_URL : VOICE_URL, session::stopped)) {
                 session.reason = "START_FAILED";
@@ -2025,28 +2584,79 @@ public class VDisplayHelper {
             long tStart = nowMillis() - t0;
             if (appMode && stopBreenoAsync) {
                 // 主路径先零阻塞启动 ChatGPT，紧接着并行杀小布，彻底隐藏 500ms FloatSpeechActivity 超时！
-                breenoLatch = spawnAsyncStopBreeno(breenoDelayMs, session::stopped, breenoOk);
+                breenoLatch = spawnAsyncStopBreeno(breenoDelayMs,
+                        () -> session.stopped() || session.abandonUia.get(), breenoOk, diag);
             }
+            session.launchedTask = freshTaskId(previousTasks, taskIds(display, true));
+            if (session.launchedTask < 0) {
+                session.reason = "DISPLAY_TASK_UNCONFIRMED";
+                return 1;
+            }
+            if (!session.publishStarting(resetStopMarker)) return 0;
+            session.launchSucceeded = true;
+            session.launchFinished.countDown();
             UiaSession automation = uiaTask.get();
             long tUia = nowMillis() - t0;
-            VoiceUi ui = new AndroidVoiceUi(automation, display, session.power, session::stopped);
-            long[] freshSteps = new long[3];
+            AndroidVoiceUi ui = new AndroidVoiceUi(automation, display, spec[0], spec[1], session::stopped, Long.MAX_VALUE);
+            ui.freshDiag = diag;
+            UiSnapshot[] lastVoice = new UiSnapshot[1];
             final CountDownLatch waitBreeno = breenoLatch;
             BooleanSupplier awaitBreenoBeforeMic = () -> {
-                if (waitBreeno == null) return true;
+                long waitStart = System.nanoTime();
                 try {
-                    return waitBreeno.await(1500, TimeUnit.MILLISECONDS) && breenoOk.get();
+                    if (!taskIds(display, true).equals(List.of(session.launchedTask))) return false;
+                    if (waitBreeno == null) return true;
+                    long until = nowMillis() + 1500;
+                    while (!session.stopped() && nowMillis() < until) {
+                        if (waitBreeno.await(Math.min(40, remainingMillis(until)), TimeUnit.MILLISECONDS)) return breenoOk.get();
+                    }
+                    return false;
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     return false;
+                } catch (Exception e) {
+                    log("DISPLAY_TASK_UNCONFIRMED: " + e);
+                    return false;
+                } finally {
+                    diag.breenoWait = Math.max(0, diag.breenoWait) + (System.nanoTime() - waitStart);
                 }
             };
-            if (appMode && !enterFreshChatVoice(ui, 9000, () -> session.mayOwnVoice = true, awaitBreenoBeforeMic, freshSteps)) {
-                session.reason = "FRESH_VOICE_UNCONFIRMED";
-                return 1;
+            if (appMode) {
+                if (!session.stopped() && session.firstFrameNanos == 0) session.firstFrame.await(280, TimeUnit.MILLISECONDS);
+                boolean fresh = enterFreshChatVoice(ui, 9000, () -> {
+                    session.ownedWindow = lastVoice[0].windowId;
+                    session.ownedVoiceRun = ui.observedVoiceRun;
+                },
+                        awaitBreenoBeforeMic, freshSteps, diag, lastVoice);
+                if (session.ownedWindow >= 0 && session.ownedVoiceRun == null) session.ownedVoiceRun = ui.observedVoiceRun;
+                session.voiceAttempted = diag.tapAttempted;
+                if (!fresh) {
+                    session.reason = diag.sawPro ? "EFFORT_PRO_UNCONFIRMED" : "FRESH_VOICE_UNCONFIRMED";
+                    if (!session.stopped() && session.voiceAttempted && (!diag.sawPro || session.ownedWindow < 0)
+                            && !testOnly) return session.keepUnconfirmed(session.reason, diag, diagSink, freshSteps);
+                    return 1;
+                }
+                ui.freshDiag = null;
+            } else {
+                long voiceDeadline = nowMillis() + 9000;
+                while (!session.stopped() && nowMillis() < voiceDeadline) {
+                    UiSnapshot voice = ui.snapshot(ScanMode.FULL);
+                    if (voice.complete && voice.inVoice() && voice.startBtn == null && !voice.inExistingChat) {
+                        lastVoice[0] = voice;
+                        session.ownedWindow = voice.windowId;
+                        break;
+                    }
+                    if (voice.showsPro()) {
+                        session.reason = "EFFORT_PRO_UNCONFIRMED";
+                        return !session.stopped() && !testOnly ? session.keepUnconfirmed(session.reason, diag, diagSink, freshSteps) : 1;
+                    }
+                    ui.pause(80);
+                }
+                if (lastVoice[0] == null) return session.stopped() || testOnly ? 1
+                        : session.keepUnconfirmed("VOICE_NOT_STARTED", diag, diagSink, freshSteps);
             }
             long tFresh = nowMillis() - t0;
-            EffortResult effort = ensureVoiceEffortXhigh(ui, 9000);
+            EffortResult effort = ensureVoiceEffortXhigh(ui, 9000, lastVoice[0]);
             long tEffort = nowMillis() - t0;
             log("XHIGH_READY=" + (effort == EffortResult.XHIGH));
             if (effort == EffortResult.UNSAFE) {
@@ -2054,57 +2664,105 @@ public class VDisplayHelper {
                 return 1;
             }
             if (session.stopped()) return 0;
+            if (effort == EffortResult.NOT_CONFIRMED) {
+                session.reason = "EFFORT_XHIGH_UNCONFIRMED";
+                return testOnly ? 1 : session.keepUnconfirmed(session.reason, diag, diagSink, freshSteps);
+            }
+            UiSnapshot effortEvidence = automation.lastSnapshot;
             long connectDeadline = ui.now() + 5000;
             int connectPoll = 0;
             while (!session.stopped() && ui.now() < connectDeadline) {
-                boolean verify = (connectPoll % 12 == 0) || (connectDeadline - ui.now() < 600);
                 connectPoll++;
-                if (voiceService(session::stopped, Math.min(connectDeadline, ui.now() + 1500), verify) == VoiceService.ACTIVE) {
-                    boolean inVoiceNow = (connectPoll == 1 && effort == EffortResult.XHIGH) || ui.snapshot().inVoice();
-                    if (inVoiceNow) {
-                        if (testOnly) {
-                            long tActive = nowMillis() - t0;
-                            String timingMsg = formatTiming(spec, t0, tOpen, tStart, tUia, freshSteps, tFresh, tEffort, tActive);
-                            log(timingMsg);
-                            if (timingSink != null) timingSink.accept(timingMsg);
-                            session.reason = "TEST_COMPLETE";
-                            return effort == EffortResult.XHIGH ? 0 : 1;
+                if (ui.probeVoiceService() == VoiceService.ACTIVE) {
+                    if (ui.stopped() || ui.now() >= connectDeadline) break;
+                    VoiceRun observedRun = ui.observedVoiceRun;
+                    if (diag.tVoiceSvc == -1) diag.tVoiceSvc = ui.now() - diag.t0;
+                    boolean inVoiceNow = connectPoll == 1 && effortEvidence.windowId == session.ownedWindow
+                            && confirmedXhigh(effortEvidence) && automation.stillCurrent(effortEvidence, display);
+                    if (!inVoiceNow) {
+                        UiSnapshot liveVoice = ui.snapshot(ScanMode.VOICE);
+                        if (liveVoice.showsPro()) {
+                            session.reason = "EFFORT_PRO_UNCONFIRMED";
+                            return 1;
                         }
-                        if (!session.activate(effort)) return 0;
+                        inVoiceNow = liveVoice.windowId == session.ownedWindow && confirmedXhigh(liveVoice);
+                    }
+                    if (inVoiceNow && (session.ownedVoiceRun == null || session.ownedVoiceRun.sameRun(observedRun))) {
+                        session.ownedVoiceRun = observedRun;
+                        if (!testOnly && !session.activate(effort)) return 0;
                         long tActive = nowMillis() - t0;
                         String timingMsg = formatTiming(spec, t0, tOpen, tStart, tUia, freshSteps, tFresh, tEffort, tActive);
                         log(timingMsg);
                         if (timingSink != null) timingSink.accept(timingMsg);
+                        emitFreshDiag(diag, diagSink, testOnly ? "TEST_COMPLETE" : "CONNECTED", freshSteps);
+                        if (testOnly) {
+                            session.reason = "TEST_COMPLETE";
+                            return effort == EffortResult.XHIGH ? 0 : 1;
+                        }
                         return keepVscreenAlive(session);
                     }
                 }
-                ui.pause(25);
+                ui.pause(80);
             }
             session.reason = "VOICE_NOT_STARTED";
-            return 1;
+            return session.stopped() || testOnly ? 1 : session.keepUnconfirmed(session.reason, diag, diagSink, freshSteps);
         } catch (Exception e) {
             if (session.stopped()) return 0;
             session.reason = "ERROR";
             log("VSCREEN_ERROR: " + e);
             return 1;
         } finally {
-            if (uiaTask != null) uiaTask.cancel(true);
+            session.launchFinished.countDown();
+            session.voiceAttempted |= diag.tapAttempted;
+            session.abandonUia.set(true);
+            if (uiaThread != null) joinUiaConnect(uiaThread);
+            if (breenoLatch != null) awaitBreenoExit(breenoLatch);
             if (!session.cleanupStarted.get()) session.reason = exitReason(session.reason, session.stopped(), sStopRequested);
             try {
-                session.cleanup(!"HANDOFF_TO_MAIN_DISPLAY".equals(session.reason));
+                try {
+                    emitFreshDiag(diag, diagSink, session.reason, freshSteps);
+                } finally {
+                    boolean explicit = session.stopRequested.get() || sStopRequested;
+                    session.cleanup(!"HANDOFF_TO_MAIN_DISPLAY".equals(session.reason)
+                            && (explicit || testOnly || "EFFORT_PRO_UNCONFIRMED".equals(session.reason)));
+                }
             } finally {
                 session.finished.countDown();
             }
         }
     }
 
-    private static CountDownLatch spawnAsyncStopBreeno(long delayMs, BooleanSupplier stopped, AtomicBoolean okOut) {
+    private static void joinUiaConnect(Thread thread) {
+        boolean interrupted = Thread.interrupted();
+        while (thread.isAlive()) {
+            try { thread.join(); }
+            catch (InterruptedException e) { interrupted = true; }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+    }
+
+    private static void awaitBreenoExit(CountDownLatch finished) {
+        boolean interrupted = Thread.interrupted();
+        while (finished.getCount() != 0) {
+            try { finished.await(); }
+            catch (InterruptedException e) { interrupted = true; }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+    }
+
+    private static CountDownLatch spawnAsyncStopBreeno(long delayMs, BooleanSupplier stopped, AtomicBoolean okOut,
+                                                      FreshDiag diag) {
         CountDownLatch latch = new CountDownLatch(1);
         Thread t = new Thread(() -> {
             try {
                 if (delayMs > 0) Thread.sleep(delayMs);
-                boolean ok = forceStopPackageFast(SPEECH_ASSIST_PKG, stopped);
-                okOut.set(ok);
+                if (stopped.getAsBoolean()) return;
+                diag.breenoStart = nowMillis() - diag.t0;
+                try {
+                    okOut.set(forceStopPackageFast(SPEECH_ASSIST_PKG, stopped));
+                } finally {
+                    diag.breenoEnd = nowMillis() - diag.t0;
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 okOut.set(false);
@@ -2115,6 +2773,65 @@ public class VDisplayHelper {
         t.setDaemon(true);
         t.start();
         return latch;
+    }
+
+    static final class FreshDiag {
+        final long t0;
+        int dispStateOpen = -1, dispStateFirstWin = -1;
+        volatile long frame1 = -1, breenoStart = -1, breenoEnd = -1;
+        int snaps, snapErr, newChatTaps;
+        int incomplete;
+        // Durations stay in nanoseconds until formatting.
+        long snapMax = -1, winMax = -1, rootMax = -1, walkMax = -1, breenoWait = -1;
+        long firstWin = -1, firstRoot = -1, firstOld = -1, firstNoStart = -1, firstVoice = -1;
+        long firstNewChatTap = -1, oldCleared = -1, tapDone = -1, tVoiceSvc = -1;
+        boolean tapAttempted, tapDispatched, sawPro, emitted;
+
+        FreshDiag(long t0) { this.t0 = t0; }
+
+        void recordSnapshot(UiSnapshot snap, boolean walkedRoot, long endedNs, long elapsedNs, long rootNs) {
+            snaps++;
+            if (!snap.complete) incomplete++;
+            snapMax = Math.max(snapMax, elapsedNs);
+            rootMax = Math.max(rootMax, rootNs);
+            long at = TimeUnit.NANOSECONDS.toMillis(endedNs) - t0;
+            boolean old = snap.newChatBtn != null || snap.inExistingChat;
+            boolean voice = snap.inVoice();
+            if (old && firstOld == -1) firstOld = at;
+            if (!old && walkedRoot && snap.complete) {
+                if (firstOld != -1 && oldCleared == -1 && cleanHome(snap)) oldCleared = at;
+                if (!voice && snap.startBtn == null && firstNoStart == -1) firstNoStart = at;
+            }
+            if (voice && snap.complete && firstVoice == -1) firstVoice = at;
+        }
+
+        private static long ms(long ns) {
+            return ns == -1 ? -1 : TimeUnit.NANOSECONDS.toMillis(ns);
+        }
+
+        String format() {
+            long stopEnd = breenoEnd;
+            return "FRESH_DIAG dispState=" + dispStateOpen + "/" + dispStateFirstWin
+                    + " frame1=" + frame1 + " snaps=" + snaps + " snapMax=" + ms(snapMax)
+                    + " winMax=" + ms(winMax) + " rootMax=" + ms(rootMax) + " walkMax=" + ms(walkMax)
+                    + " snapErr=" + snapErr + " firstWin=" + firstWin + " firstRoot=" + firstRoot
+                    + " firstOld=" + firstOld + " firstNoStart=" + firstNoStart + " firstVoice=" + firstVoice
+                    + " newChatTaps=" + newChatTaps + " firstNewChatTap=" + firstNewChatTap
+                    + " oldCleared=" + oldCleared + " tapDone=" + tapDone
+                    + " breenoStart=" + breenoStart + " breenoEnd=" + stopEnd + " breenoWait=" + ms(breenoWait)
+                    + " tVoiceSvc=" + tVoiceSvc;
+        }
+    }
+
+    private static void emitFreshDiag(FreshDiag diag, Consumer<String> sink, String result, long[] steps) {
+        if (diag.emitted) return;
+        diag.emitted = true;
+        Consumer<String> output = sink == null ? VDisplayHelper::log : sink;
+        output.accept(diag.format());
+        output.accept("FRESH_RESULT reason=" + result
+                + " firstHome=" + (steps == null || steps[0] == 0 ? -1 : steps[0] - diag.t0)
+                + " tapAttempted=" + diag.tapAttempted + " tapDispatched=" + diag.tapDispatched
+                + " firstVoice=" + diag.firstVoice + " tVoiceSvc=" + diag.tVoiceSvc + " incomplete=" + diag.incomplete);
     }
 
     private static String formatTiming(int[] spec, long t0, long tOpen, long tStart, long tUia,
@@ -2141,7 +2858,7 @@ public class VDisplayHelper {
         for (int ticks = 0; !session.stopped(); ticks++) {
             if (ticks == 10) {
                 ticks = 0;
-                if (isMainScreenUnlocked(session::stopped) && mainChatGptFocused(session::stopped) && !session.stopped()) {
+                if (session.ownedVoiceRun != null && movedToUnlockedMain(session)) {
                     session.reason = "HANDOFF_TO_MAIN_DISPLAY";
                     return 0;
                 }
@@ -2157,6 +2874,22 @@ public class VDisplayHelper {
             Thread.sleep(200);
         }
         return 0;
+    }
+
+    private static boolean movedToUnlockedMain(VscreenSession session) {
+        try {
+            if (displayState(0) != 2 || !ownedTaskMovedToMain(session.launchedTask, taskIds(0, true),
+                    taskIds(session.display, true)) || !isMainScreenUnlocked(session::stopped)) return false;
+            VoiceRun[] running = new VoiceRun[1];
+            return voiceService(session::stopped, nowMillis() + 850, false, run -> running[0] = run) == VoiceService.ACTIVE
+                    && session.ownedVoiceRun.sameRun(running[0]) && !session.stopped();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    static boolean ownedTaskMovedToMain(int task, List<Integer> main, List<Integer> virtual) {
+        return task >= 0 && main.contains(task) && !virtual.contains(task);
     }
 
     // ==================== 常驻休眠守护引擎（零 JVM 冷启 + 全 Binder 直连） ====================
@@ -2237,6 +2970,29 @@ public class VDisplayHelper {
         }
     }
 
+    static final class RouteConfigFile {
+        private final File file;
+        private BasicFileAttributes previous;
+        private RouteConfig config = new RouteConfig();
+
+        RouteConfigFile(File file) { this.file = file; }
+
+        RouteConfig current() throws IOException {
+            try {
+                BasicFileAttributes attrs = Files.readAttributes(file.toPath(), BasicFileAttributes.class);
+                if (previous == null || attrs.fileKey() == null || !attrs.fileKey().equals(previous.fileKey())
+                        || !attrs.lastModifiedTime().equals(previous.lastModifiedTime()) || attrs.size() != previous.size()) {
+                    config = RouteConfig.parse(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
+                    previous = attrs;
+                }
+            } catch (NoSuchFileException e) {
+                previous = null;
+                config = new RouteConfig();
+            }
+            return config;
+        }
+    }
+
     static final class LogMatch {
         final String reason;
         final String sourceKind;
@@ -2248,12 +3004,14 @@ public class VDisplayHelper {
 
     static final class LogMatcher {
         private final String wakeupUid;
+        private final Pattern wakeupUidField;
         private final String logcatSince;
         long lastWakeMarker = 0;
         long powerPassthroughUntil = 0;
 
         LogMatcher(String wakeupUid, String logcatSince) {
             this.wakeupUid = wakeupUid == null ? "" : wakeupUid.trim();
+            wakeupUidField = Pattern.compile("(?:^|[(,\\s])uid=" + Pattern.quote(this.wakeupUid) + "(?=[,)\\s]|$)");
             this.logcatSince = logcatSince;
         }
 
@@ -2295,7 +3053,7 @@ public class VDisplayHelper {
             }
             String matched = null;
             if ("PowerManagerService".equals(tag) && !wakeupUid.isEmpty()
-                    && msg.contains("Waking up") && msg.contains("uid=" + wakeupUid) && msg.contains("WakeupService")) {
+                    && msg.contains("Waking up") && msg.contains("WakeupService") && wakeupUidField.matcher(msg).find()) {
                 matched = "voice_pms_wakeup";
             } else if (msg.contains("Pkg=" + SPEECH_ASSIST_PKG) && msg.contains("LaunchedFromPackage=" + WAKEUP_PKG)) {
                 matched = "voice_atm_theme";
@@ -2319,13 +3077,17 @@ public class VDisplayHelper {
                 lastWakeMarker = nowSec;
             }
             if (matched == null) return null;
-            lastWakeMarker = 0;
+            if (matched.equals("voice_pms_wakeup") || matched.equals("voice_atm_theme") || matched.equals("voice_atm_uid")) {
+                lastWakeMarker = nowSec;
+            } else {
+                lastWakeMarker = 0;
+            }
             return new LogMatch(matched, matched.startsWith("voice_") ? "voice" : "power");
         }
     }
 
     private static final class DaemonServer {
-        final File confFile, logFile, pidFile, stateDir, vdisplayStateFile, vdisplayStopFile;
+        final File logFile, pidFile, stateDir, vdisplayStateFile, vdisplayStopFile;
         final int myPid, myUid;
         final Object dispatchLock = new Object();
         final Object logLock = new Object();
@@ -2333,6 +3095,7 @@ public class VDisplayHelper {
         final AtomicReference<VscreenSession> activeVscreen = new AtomicReference<>();
         final AtomicReference<AtomicBoolean> activeMainFlowCancel = new AtomicReference<>();
         final AtomicReference<Thread> activeMainFlowThread = new AtomicReference<>();
+        final CountDownLatch ctrlShutdownDone = new CountDownLatch(1);
         final ExecutorService logExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "b2c-log-writer");
             t.setDaemon(true);
@@ -2348,16 +3111,16 @@ public class VDisplayHelper {
                 },
                 new ThreadPoolExecutor.DiscardOldestPolicy());
         volatile String wakeupUid;
-        volatile long confMtime = -1;
-        volatile RouteConfig cachedConfig = new RouteConfig();
+        final RouteConfigFile routes;
         volatile Process logcatProcess;
         volatile Object ctrlServerSocket;
+        volatile boolean ctrlShuttingDown;
         int logWriteCount = 0;
-        long lastVoiceTriggerSec = -10;
-        long lastPowerTriggerSec = -10;
+        volatile long lastVoiceTriggerSec = -10;
+        volatile long lastPowerTriggerSec = -10;
 
         DaemonServer(String confPath, String logPath, String pidPath, String stateDirPath, String wakeupUid) throws Exception {
-            this.confFile = new File(confPath);
+            this.routes = new RouteConfigFile(new File(confPath));
             this.logFile = new File(logPath);
             this.pidFile = new File(pidPath);
             this.stateDir = new File(stateDirPath);
@@ -2377,14 +3140,17 @@ public class VDisplayHelper {
             }
         }
 
-        private void atomicWriteFile(File file, String content) {
+        private boolean atomicWriteFile(File file, String content) {
             try {
                 File parent = file.getParentFile();
                 if (parent != null) parent.mkdirs();
                 File tmp = new File(file.getAbsolutePath() + ".tmp." + myPid + "." + Thread.currentThread().getId());
                 Files.write(tmp.toPath(), content.getBytes(StandardCharsets.UTF_8));
                 Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (Throwable ignored) {}
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
         }
 
         void logMain(String msg) {
@@ -2420,18 +3186,6 @@ public class VDisplayHelper {
                     }
                 } catch (Throwable ignored) {}
             }
-        }
-
-        private RouteConfig getConfig() {
-            long m = confFile.exists() ? confFile.lastModified() : -2;
-            if (m != confMtime) {
-                try {
-                    String text = confFile.exists() ? new String(Files.readAllBytes(confFile.toPath()), StandardCharsets.UTF_8) : "";
-                    cachedConfig = RouteConfig.parse(text);
-                    confMtime = m;
-                } catch (Throwable ignored) {}
-            }
-            return cachedConfig;
         }
 
         private String readWakeupUidIfNeeded() {
@@ -2544,18 +3298,37 @@ public class VDisplayHelper {
             return ok;
         }
 
-        private void cancelMainFlow() {
-            AtomicBoolean prev = activeMainFlowCancel.getAndSet(null);
+        private boolean cancelMainFlow() {
+            AtomicBoolean prev = activeMainFlowCancel.get();
             if (prev != null) prev.set(true);
-            Thread prevThread = activeMainFlowThread.getAndSet(null);
+            Thread prevThread = activeMainFlowThread.get();
             if (prevThread != null && prevThread.isAlive()) {
                 try { prevThread.join(1500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                if (prevThread.isAlive()) return false;
             }
+            activeMainFlowCancel.compareAndSet(prev, null);
+            activeMainFlowThread.compareAndSet(prevThread, null);
+            return true;
         }
 
         private String stopActiveVscreen() {
             VscreenSession cur = activeVscreen.get();
-            if (cur == null || cur.isDone()) return "VDISPLAY_IDLE";
+            if (cur == null) return "VDISPLAY_IDLE";
+            if (cur.isDone()) {
+                if (!"HANGUP_UNCONFIRMED".equals(cur.reason)) return "VDISPLAY_IDLE";
+                if (!cur.resourcesReleased) cur.releaseResources();
+                if (!cur.resourcesReleased) return "VDISPLAY_STOP_UNCONFIRMED";
+                if (sStopRequested || voiceService(NEVER_STOP, nowMillis() + 850) != VoiceService.INACTIVE) {
+                    return "VDISPLAY_STOP_UNCONFIRMED";
+                }
+                cur.reason = "STOP_REQUESTED";
+                if (!cur.publishCleanup("ENDED")) {
+                    cur.reason = "HANGUP_UNCONFIRMED";
+                    return "VDISPLAY_STOP_UNCONFIRMED";
+                }
+                activeVscreen.compareAndSet(cur, null);
+                return "VDISPLAY_STOPPED";
+            }
             cur.requestStop();
             boolean done = false;
             try {
@@ -2564,8 +3337,9 @@ public class VDisplayHelper {
                 Thread.currentThread().interrupt();
             }
             if (!done) return "VDISPLAY_STOP_UNCONFIRMED";
+            if ("HANGUP_UNCONFIRMED".equals(cur.reason)) return "VDISPLAY_STOP_UNCONFIRMED";
             activeVscreen.compareAndSet(cur, null);
-            return "HANGUP_UNCONFIRMED".equals(cur.reason) ? "VDISPLAY_STOP_UNCONFIRMED" : "VDISPLAY_STOPPED";
+            return "VDISPLAY_STOPPED";
         }
 
         private long readTriggerTs(String kind) {
@@ -2599,8 +3373,8 @@ public class VDisplayHelper {
                 long boostGen = 0;
                 boolean transferredLocks = false;
                 try {
-                    // 先从内存缓存解析路由；若为 off 直接放行，绝不触碰 WakeLock 与 PerfBoost！
-                    RouteConfig cfg = getConfig();
+                    if (sStopRequested || ctrlShuttingDown) return false;
+                    RouteConfig cfg = routes.current();
                     String target = explicitTarget;
                     String screenState = "any";
                     if (target == null || target.isEmpty() || "voice".equals(target) || "power".equals(target)) {
@@ -2621,21 +3395,22 @@ public class VDisplayHelper {
                     }
                     if ("off".equals(target)) return true;
 
-                    // 确认有效路由后立刻接牢 PARTIAL_WAKE_LOCK 与单所有者瞬时 PerfController！
-                    try {
-                        pm = getIPowerManager();
-                        wl = acquirePartialWakeLock(pm);
-                        boostGen = PerfController.engage(pm, PERF_BOOST_MAX_MS);
-                    } catch (Throwable ignored) {}
-
-                    logMain("命中 [" + reasonTag + ":" + screenState + "] -> 停止小布并拉起 " + target + " (delay=" + String.format(Locale.US, "%.2f", cfg.handoffDelay) + "s)");
-                    cancelMainFlow();
-
                     boolean earlyPmsWakeup = "voice_pms_wakeup".equals(reasonTag);
                     long breenoDelayMs = earlyPmsWakeup ? 100L : 0L;
-
-                    if ("chatgpt_vscreen".equals(target)) {
+                    boolean vscreenTarget = "chatgpt_vscreen".equals(target);
+                    String triggerLog = "命中 [" + reasonTag + ":" + screenState + "] -> 停止小布并拉起 "
+                            + target + " (delay=" + cfg.handoffDelay + "s)";
+                    if (!vscreenTarget) logMain(triggerLog);
+                    if (!cancelMainFlow()) return false;
+                    if (vscreenTarget) {
                         VscreenSession cur = activeVscreen.get();
+                        if (cur != null && cur.isDone() && "HANGUP_UNCONFIRMED".equals(cur.reason)) {
+                            if ("VDISPLAY_STOP_UNCONFIRMED".equals(stopActiveVscreen())) {
+                                logMain("转发失败 (chatgpt_vscreen: 上一轮挂断未确认)");
+                                return false;
+                            }
+                            cur = null;
+                        }
                         if (cur != null && !cur.isDone()) {
                             if (cur.cleanupStarted.get()) {
                                 // 上一轮正在清理，必须先确认结束，绝不重叠启动新虚拟屏
@@ -2645,7 +3420,7 @@ public class VDisplayHelper {
                                 }
                             } else if (cur.inGracePeriod()) {
                                 forceStopPackageFast(SPEECH_ASSIST_PKG, () -> sStopRequested);
-                                logMain("虚拟屏建连中，忽略 8 秒保护期内的重复触发");
+                                logMain("虚拟屏建连中，忽略 12 秒保护期内的重复触发");
                                 return true;
                             } else {
                                 forceStopPackageFast(SPEECH_ASSIST_PKG, () -> sStopRequested);
@@ -2655,14 +3430,27 @@ public class VDisplayHelper {
                                 return !"VDISPLAY_STOP_UNCONFIRMED".equals(stopRes);
                             }
                         }
+                    }
+                    // 重复触发和挂断沿用已有会话的资源，启动新会话才接管 Boost。
+                    try {
+                        pm = getIPowerManager();
+                        wl = acquirePartialWakeLock(pm);
+                        boostGen = PerfController.engage(pm, PERF_BOOST_MAX_MS);
+                    } catch (Throwable ignored) {}
+
+                    if (vscreenTarget) {
                         final String vmode = "voice_xhigh".equals(cfg.voiceXhighMode) ? "voice_xhigh" : "app_xhigh";
-                        atomicWriteFile(vdisplayStopFile, "");
                         int[] spec = resolveVirtualDisplaySpec(0, 0, 0);
-                        logMain("启动虚拟屏（" + spec[0] + "x" + spec[1] + "@" + spec[2] + ", " + vmode + ", 热引擎）");
-                        final long gen = sessionGenSeq.incrementAndGet();
-                        final VscreenSession next = new VscreenSession(
-                                vdisplayStateFile.getAbsolutePath(), vdisplayStopFile.getAbsolutePath(),
-                                gen, () -> sessionGenSeq.get() == gen);
+                        final long gen;
+                        synchronized (sessionGenSeq) { gen = sessionGenSeq.incrementAndGet(); }
+                        final VscreenSession next;
+                        try {
+                            next = new VscreenSession(vdisplayStateFile.getAbsolutePath(),
+                                    vdisplayStopFile.getAbsolutePath(), gen, () -> sessionGenSeq.get() == gen, sessionGenSeq);
+                        } catch (Exception initErr) {
+                            logMain(new FreshDiag(triggerStartMs).format());
+                            throw initErr;
+                        }
                         // 发布会话前先交付 WakeLock 与 Boost 所有权，杜绝快速取消时的泄漏空档！
                         next.attachResources(pm, wl, boostGen);
                         activeVscreen.set(next);
@@ -2671,9 +3459,10 @@ public class VDisplayHelper {
                             try {
                                 rc = executeVscreenSession(next, vmode, spec[0], spec[1], spec[2], false, false,
                                         triggerStartMs, true, breenoDelayMs,
-                                        tMsg -> logMain("虚拟屏就绪（" + tMsg + "）"));
+                                        tMsg -> logMain("虚拟屏就绪（" + tMsg + "）"), this::logMain,
+                                        () -> atomicWriteFile(vdisplayStopFile, ""));
                             } finally {
-                                activeVscreen.compareAndSet(next, null);
+                                if (!"HANGUP_UNCONFIRMED".equals(next.reason)) activeVscreen.compareAndSet(next, null);
                                 if (rc != 0 && !"STOP_REQUESTED".equals(next.reason)
                                         && !"HANDOFF_TO_MAIN_DISPLAY".equals(next.reason)
                                         && !"VOICE_ENDED".equals(next.reason)) {
@@ -2681,18 +3470,22 @@ public class VDisplayHelper {
                                 }
                             }
                         }, "b2c-vscreen-worker");
-                        worker.setDaemon(true);
                         try {
+                            worker.setDaemon(true);
+                            worker.setPriority(Thread.MAX_PRIORITY);
                             worker.start();
                             transferredLocks = true;
                         } catch (Throwable startErr) {
+                            logMain(new FreshDiag(triggerStartMs).format());
                             activeVscreen.compareAndSet(next, null);
                             next.cleanup(false);
                             transferredLocks = true;
                             throw startErr;
                         }
-                        boolean openedOk = next.opened.await(2500, TimeUnit.MILLISECONDS) && next.display > 0;
-                        if (!openedOk) {
+                        boolean launchFinished = next.launchFinished.await(2500, TimeUnit.MILLISECONDS);
+                        if (launchFinished) logMain(triggerLog);
+                        if (!launchFinished || !next.launchSucceeded) {
+                            next.requestStop();
                             logMain("转发失败 (chatgpt_vscreen)");
                             return false;
                         }
@@ -2811,16 +3604,32 @@ public class VDisplayHelper {
                                 boolean ok = handleTrigger("manual_test", "power".equals(arg) ? "power" : "voice", arg, nowMillis());
                                 pw.println(ok ? ("TEST_DONE (target=" + arg + ")") : ("ERR test_failed target=" + arg));
                             } else if ("SHUTDOWN".equals(cmdLine)) {
-                                sStopRequested = true;
-                                dispatchExecutor.shutdownNow();
-                                cancelMainFlow();
-                                stopActiveVscreen();
-                                PerfController.forceReleaseAll();
-                                Process lp = logcatProcess;
-                                if (lp != null) lp.destroyForcibly();
-                                closeCtrlSocket();
-                                removeOwnedPidFile();
-                                pw.println("SHUTDOWN_OK");
+                                ctrlShuttingDown = true;
+                                String stopResult;
+                                synchronized (dispatchLock) {
+                                    stopResult = stopActiveVscreen();
+                                    if (!cancelMainFlow()) stopResult = "VDISPLAY_STOP_UNCONFIRMED";
+                                    if (!"VDISPLAY_STOP_UNCONFIRMED".equals(stopResult) && !PerfController.forceReleaseAll()) {
+                                        stopResult = "VDISPLAY_STOP_UNCONFIRMED";
+                                    }
+                                }
+                                if ("VDISPLAY_STOP_UNCONFIRMED".equals(stopResult)) {
+                                    ctrlShuttingDown = false;
+                                    logMain(stopResult);
+                                    pw.println(stopResult);
+                                    continue;
+                                }
+                                try {
+                                    sStopRequested = true;
+                                    dispatchExecutor.shutdownNow();
+                                    Process lp = logcatProcess;
+                                    if (lp != null) lp.destroyForcibly();
+                                    closeCtrlSocket();
+                                    removeOwnedPidFile();
+                                    pw.println("SHUTDOWN_OK");
+                                } finally {
+                                    ctrlShutdownDone.countDown();
+                                }
                                 break;
                             } else {
                                 pw.println("ERR unknown");
@@ -2846,7 +3655,8 @@ public class VDisplayHelper {
             int b;
             while ((b = in.read()) != -1) {
                 if (b == '\n') break;
-                if (buf.size() < maxBytes) buf.write(b);
+                if (buf.size() == maxBytes) throw new IOException("Control command is too long");
+                buf.write(b);
             }
             if (b == -1 && buf.size() == 0) return null;
             return buf.toString("UTF-8");
@@ -2893,11 +3703,11 @@ public class VDisplayHelper {
             }
             readWakeupUidIfNeeded();
             boolean pidPublished = false;
+            lastVoiceTriggerSec = readTriggerTs("voice");
+            lastPowerTriggerSec = readTriggerTs("power");
 
             while (!sStopRequested) {
                 readWakeupUidIfNeeded();
-                lastVoiceTriggerSec = readTriggerTs("voice");
-                lastPowerTriggerSec = readTriggerTs("power");
                 String nowStr = new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
                 String floor = nowStr.substring(0, nowStr.indexOf('.'));
                 LogMatcher matcher = new LogMatcher(wakeupUid, nowStr);
@@ -2926,17 +3736,13 @@ public class VDisplayHelper {
                             if (elapsed >= 0 && elapsed < 3) continue;
                             if ("voice".equals(m.sourceKind)) lastVoiceTriggerSec = nowSec;
                             else lastPowerTriggerSec = nowSec;
-                            writeTriggerTs(m.sourceKind, nowSec);
                             final long eventStartMs = nowMillis();
                             final String matchReason = m.reason;
                             final String matchKind = m.sourceKind;
                             dispatchExecutor.execute(() -> {
                                 if (sStopRequested || nowMillis() - eventStartMs > 2500) return;
-                                handleTrigger(matchReason, matchKind, null, eventStartMs);
-                                long doneSec = monoSec();
-                                if ("voice".equals(matchKind)) lastVoiceTriggerSec = doneSec;
-                                else lastPowerTriggerSec = doneSec;
-                                writeTriggerTs(matchKind, doneSec);
+                                boolean handled = handleTrigger(matchReason, matchKind, null, eventStartMs);
+                                if (handled) writeTriggerTs(matchKind, nowSec);
                             });
                         }
                     }
@@ -2950,6 +3756,10 @@ public class VDisplayHelper {
                     logMain("logcat 监听断开，1 秒后自动重连");
                     try { Thread.sleep(1000); } catch (InterruptedException e) { break; }
                 }
+            }
+            if (ctrlShuttingDown) {
+                try { ctrlShutdownDone.await(); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             }
             return 0;
         }
@@ -2980,14 +3790,14 @@ public class VDisplayHelper {
             if (peerUid != myUid && peerUid != 0) return 2;
             lsCls.getMethod("setSoTimeout", int.class).invoke(sock, 8000);
             OutputStream os = (OutputStream) lsCls.getMethod("getOutputStream").invoke(sock);
+            connected = true;
             os.write((command + "\n").getBytes(StandardCharsets.UTF_8));
             os.flush();
-            connected = true;
             BufferedReader br = new BufferedReader(new InputStreamReader(
                     (InputStream) lsCls.getMethod("getInputStream").invoke(sock), StandardCharsets.UTF_8));
             String resp = br.readLine();
             if (resp != null) System.out.println(resp);
-            return resp != null && !resp.startsWith("ERR") ? 0 : 1;
+            return resp != null && !resp.startsWith("ERR") && !"VDISPLAY_STOP_UNCONFIRMED".equals(resp) ? 0 : 1;
         } catch (Throwable e) {
             return connected ? 1 : 2;
         } finally {

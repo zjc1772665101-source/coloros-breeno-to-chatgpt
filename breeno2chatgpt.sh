@@ -17,6 +17,7 @@ DEFAULT_DELAY=0.25
 VOICE_SESSION_TX_CODE=3
 VOICE_SESSION_FLAGS=4
 CHATGPT_PKG=com.openai.chatgpt
+SPEECH_ASSIST_PKG=com.heytap.speechassist
 WAKEUP_PKG=com.oplus.ovoicemanager.wakeup
 ASSISTANT_ROLE=android.app.role.ASSISTANT
 
@@ -270,15 +271,15 @@ resolve_route_target() {
 }
 
 helper_available() {
-    [ -f "$VDISPLAY_DEX" ] && command -v app_process64 >/dev/null 2>&1
-}
-
-daemon_dex_ready() {
     [ -s "$VDISPLAY_DEX" ] && command -v app_process64 >/dev/null 2>&1
 }
 
+daemon_dex_ready() {
+    helper_available
+}
+
 daemon_ctrl() {
-    daemon_dex_ready || return 1
+    daemon_dex_ready || return 2
     timeout -k 0.5 8 env CLASSPATH="$VDISPLAY_DEX" app_process64 /system/bin VDisplayHelper ctrl "$@" 2>/dev/null
 }
 
@@ -334,12 +335,32 @@ vdisplay_is_running() {
 vdisplay_in_grace_period() {
     case "$vstarted" in ''|0*|*[!0-9]*) return 1 ;; esac
     age=$(($(monotonic_seconds) - vstarted))
-    [ "$age" -ge 0 ] && [ "$age" -lt 8 ]
+    [ "$age" -ge 0 ] && { [ "$vreason" = INITIALIZING ] || [ "$age" -lt 12 ]; }
+}
+
+stop_vdisplay_ctrl() {
+    ctrl_rc=0
+    ctrl_res=$(daemon_ctrl STOP_VDISPLAY) || ctrl_rc=$?
+    case "$ctrl_res" in
+        VDISPLAY_STOPPED|VDISPLAY_IDLE) vdisplay_stop_result=$ctrl_res; return 0 ;;
+        VDISPLAY_STOP_UNCONFIRMED) return 1 ;;
+    esac
+    [ "$ctrl_rc" -eq 2 ] && return 2
+    return 1
 }
 
 stop_vdisplay() {
     vdisplay_stop_result=VDISPLAY_IDLE
     if ! vdisplay_is_running; then
+        # The resident engine registers the session in memory before writing STARTING.
+        if is_running && is_helper_process "$daemon_pid" daemon; then
+            ctrl_stop_rc=0
+            stop_vdisplay_ctrl || ctrl_stop_rc=$?
+            case "$ctrl_stop_rc" in
+                0) return 0 ;;
+                1) echo VDISPLAY_STOP_UNCONFIRMED >&2; return 1 ;;
+            esac
+        fi
         [ "$vreason" = HANGUP_UNCONFIRMED ] || return 0
         if services=$(timeout -k 0.1 2 dumpsys activity services "$CHATGPT_PKG" 2>&1); then
             case "$services" in
@@ -352,24 +373,24 @@ stop_vdisplay() {
     fi
     stopped_vpid=$vpid stopped_display=${vdisplay:-0} stopped_started=$vstarted
     if is_helper_process "$stopped_vpid" daemon; then
-        ctrl_rc=0
-        ctrl_res=$(daemon_ctrl STOP_VDISPLAY) || ctrl_rc=$?
-        case "$ctrl_res" in
-            VDISPLAY_STOPPED|VDISPLAY_IDLE) vdisplay_stop_result=$ctrl_res; return 0 ;;
-            VDISPLAY_STOP_UNCONFIRMED) echo VDISPLAY_STOP_UNCONFIRMED >&2; return 1 ;;
-        esac
-        if [ "$ctrl_rc" -eq 1 ]; then
+        ctrl_stop_rc=0
+        stop_vdisplay_ctrl || ctrl_stop_rc=$?
+        [ "$ctrl_stop_rc" -ne 0 ] || return 0
+        if [ "$ctrl_stop_rc" -ne 2 ] || [ "$stopped_display" -le 0 ] || [ -z "$stopped_started" ]; then
             echo VDISPLAY_STOP_UNCONFIRMED >&2
             return 1
         fi
-        atomic_write "$VDISPLAY_STOP_FILE" "$stopped_vpid" || return 1
+        stop_identity=$stopped_vpid:$stopped_display:$stopped_started
+        atomic_write "$VDISPLAY_STOP_FILE" "$stop_identity" || return 1
         ticks=44
         while [ "$ticks" -gt 0 ]; do
-            if ! read_vdisplay_state || [ "$vstate" = ENDED ]; then break; fi
+            if ! read_vdisplay_state || [ "$vstate" = ENDED ] ||
+                [ "$vpid:$vdisplay:$vstarted" != "$stop_identity" ]; then break; fi
             sleep 0.15
             ticks=$((ticks - 1))
         done
-        if read_vdisplay_state && [ "$vpid:$vstate" = "$stopped_vpid:ENDED" ] && [ "$vreason" != HANGUP_UNCONFIRMED ]; then
+        if read_vdisplay_state && [ "$vpid:$vdisplay:$vstarted:$vstate" = "$stop_identity:ENDED" ] &&
+            [ "$vreason" != HANGUP_UNCONFIRMED ]; then
             vdisplay_stop_result=VDISPLAY_STOPPED
             return 0
         fi
@@ -395,7 +416,7 @@ stop_vdisplay() {
     fi
     log_msg "未确认虚拟屏语音已挂断（${vreason:-无结束回执}）"
     if ! is_helper_process "$stopped_vpid" vscreen; then
-        atomic_write "$VDISPLAY_STATE_FILE" "STATE=ENDED
+        atomic_write "$VDISPLAY_STATE_FILE" "STATE=STOPPING
 PID=$stopped_vpid
 DISPLAY=$stopped_display
 STARTED=$stopped_started
@@ -412,17 +433,18 @@ launch_chatgpt_session() {
 launch_chatgpt_vscreen() {
     if vdisplay_is_running; then
         if [ "$vstate" = STARTING ] && vdisplay_in_grace_period; then
-            log_msg "虚拟屏建连中，忽略 8 秒保护期内的重复触发"
+            log_msg "虚拟屏建连中，忽略 12 秒保护期内的重复触发"
             return 0
         fi
         log_msg "再次触发 -> 结束虚拟屏（$vstate）"
         stop_vdisplay
         return
     fi
+    if [ "$vreason" = HANGUP_UNCONFIRMED ]; then stop_vdisplay || return 1; fi
     if ! helper_available; then
         log_msg "警告：缺少 vdisplay.dex 或 app_process64，回退到 ChatGPT 原生浮层"
-        launch_chatgpt_session
-        return
+        timeout -k 0.5 5 am force-stop "$SPEECH_ASSIST_PKG" >/dev/null 2>&1 && launch_chatgpt_session
+        return $?
     fi
     vmode=$VOICE_XHIGH_MODE
     [ "$vmode" = voice_xhigh ] || vmode=app_xhigh
@@ -435,8 +457,10 @@ launch_chatgpt_vscreen() {
     attempt=0
     while [ "$attempt" -lt 60 ]; do
         if read_vdisplay_state && [ "$vpid" = "$started_pid" ]; then
-            [ "$vstate" != ENDED ]
-            return
+            case "$vstate" in
+                STARTING|ACTIVE) [ "${vdisplay:-0}" -gt 0 ] && return 0 ;;
+                STOPPING|ENDED) break ;;
+            esac
         fi
         kill -0 "$started_pid" 2>/dev/null || break
         sleep 0.05
@@ -484,12 +508,8 @@ trigger_handoff() {
 do_handoff() {
     log_msg "命中 [$1] -> 停止小布并拉起 $2 (delay=${HANDOFF_DELAY}s)"
     if [ "$2" = chatgpt_vscreen ] && ! vdisplay_is_running; then
-        # 先借小布的 WakeLock 满血拉起 VDisplayHelper，待其拿到 PARTIAL_WAKE_LOCK 握手后再停小布，避免息屏休眠真空。
-        launch_rc=0
-        launch_target "$2" || launch_rc=$?
-        stop_rc=0
-        timeout -k 0.5 5 am force-stop com.heytap.speechassist >/dev/null 2>&1 || stop_rc=$?
-        if [ "$launch_rc" -ne 0 ] || [ "$stop_rc" -ne 0 ]; then
+        # 独立 Java helper 持有 WakeLock，在允许点麦前自行确认小布的停止回执。
+        if ! launch_target "$2"; then
             log_msg "转发失败 ($2)"
             return 1
         fi
@@ -561,6 +581,7 @@ match_log_event() {
         *"$WAKEUP_PKG"*) LAST_WAKE_MARKER=$now ;;
     esac
     case "$matched" in
+        voice_pms_wakeup|voice_atm_theme|voice_atm_uid) source_kind=voice; LAST_WAKE_MARKER=$now ;;
         voice_*) source_kind=voice; LAST_WAKE_MARKER=0 ;;
         power_*) source_kind=power; LAST_WAKE_MARKER=0 ;;
         *) return 1 ;;
@@ -595,7 +616,7 @@ process_log_event() {
 
 kill_daemon_children() {
     sig=${2:-TERM}
-    for child in $(ps -A -o PID,PPID 2>/dev/null | awk -v parent="$1" '$2 == parent && $1 ~ /^[1-9][0-9]*$/ {print $1}'); do
+    for child in $(ps -A -o pid,ppid 2>/dev/null | awk -v parent="$1" '$2 == parent && $1 ~ /^[1-9][0-9]*$/ {print $1}'); do
         kill "-$sig" "$child" 2>/dev/null || :
     done
 }
@@ -661,7 +682,12 @@ stop_daemon_and_sessions() {
     is_running && was_running=1 || was_running=0
     if [ "$was_running" = 1 ]; then
         if is_helper_process "$daemon_pid" daemon; then
-            daemon_ctrl SHUTDOWN >/dev/null || :
+            shutdown_rc=0
+            shutdown_reply=$(daemon_ctrl SHUTDOWN) || shutdown_rc=$?
+            if [ "$shutdown_reply" != SHUTDOWN_OK ] && [ "$shutdown_rc" -ne 2 ]; then
+                echo VDISPLAY_STOP_UNCONFIRMED >&2
+                return 1
+            fi
             stop_process is_daemon_process "$daemon_pid" daemon 30 || return 1
         else
             kill_daemon_children "$daemon_pid"

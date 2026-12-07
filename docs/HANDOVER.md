@@ -23,10 +23,11 @@
    - 待机期间必须 **0 虚拟屏、0 WakeLock、0 性能 Boost、0 `UiAutomation`、~0% CPU**（常驻 Java 守护仅阻塞在 `logcat` 管道，进程状态 `S`）。
    - **明确放弃的方案**：后台常驻挂着一个开着 ChatGPT 的虚拟屏（会持续占内存/渲染管线且触发应用保活耗电）。
 3. **绝不误选 `6 Pro`**：
-   - ChatGPT 语音界面的 5 格思考强度滑块中，第 4 格（约 `725‰`）为 `6 极高`，第 5 格（约 `~930‰`）为 `6 Pro`。
-   - 任何时刻读到 `pro` 必须左退或通过 `recoverEffort` 强制退回安全低档（`200‰`），仍无法确认则直接挂断语音并返回 `EffortResult.UNSAFE`，绝不在 Pro 状态下进入 `ACTIVE`。
+   - 旧版滑块曾使用 5 档布局。切换只使用文案精确、唯一且可执行无障碍点击的「极高」选项，选后复核面板关闭时的实际档位。
+   - Work 配置须精确核对 `GPT-6.2 Sol / 极高`。未核验的面板布局只允许用可识别的关闭控件。读到 Pro 时返回 `EffortResult.UNSAFE`，仅在任务、窗口及本轮语音服务均已绑定时执行挂断。
 4. **绝不串旧对话**：
    - `app_xhigh` 路径进入 ChatGPT `MainActivity` 后，必须满足 `homeFrames >= 2` 且持续 `FRESH_HOME_STABLE_MS = 180ms` 未见旧聊天标记（`新聊天`/`编辑菜单`/`朗读`/`分享` 等）才允许点击「开始语音对话」；若检测到旧聊天则先点击「新聊天」再重新校验。
+   - 两次首页观测须属于同一窗口且树完整。点前清空 UIA 缓存，并扩大树的覆盖范围复检。离屏父节点的可见子节点仍会被检查。
 5. **不干扰用户主屏与日常使用**：
    - 虚拟屏带 `FLAG_OWN_FOCUS | FLAG_STEAL_TOP_FOCUS_DISABLED`，绝不抢主屏焦点、不切走用户前台应用、锁屏下保持主屏息屏；
    - 手动点击桌面「小布助手」图标与「电源键 + 音量上」关机菜单均不拦截。
@@ -50,7 +51,7 @@ flowchart TD
     RT -->|chatgpt_session / gemini_session| VIS["Binder 直连 IRoleManager + IVoiceInteractionManagerService#3"]
     RT -->|chatgpt_voice| MAIN["主屏全屏 app_xhigh / voice_xhigh / off"]
     RT -->|chatgpt_vscreen| VS["按需 3/8 同 dp 隐形虚拟屏 + 并行异步杀小布 + 事件驱动 UIA"]
-    VS --> ACT["确认 6 极高 & WebRTC ACTIVE -> 立即释放 UIA / Boost / WakeLock"]
+    VS --> ACT["当代语音 UI、极高与前台服务确认 -> 释放 UIA / Boost / WakeLock"]
 ```
 
 ### 仓库文件索引
@@ -83,7 +84,7 @@ flowchart TD
    - 默认总是 `Instant`（即时）档位，且浮层 UI 不提供五档思考强度滑块，无法通过免 Root 手段让浮层进入 `6 极高`。
 3. **免 Root 实现首轮 `6 极高` 的唯一实证路线**：
    - `app_xhigh`（默认、最快）：打开 ChatGPT 首页 `MainActivity` → 确认为空白新聊天 → 点击「开始语音对话」，自然继承上一次选定的 `6 极高` 并实时核验；
-   - `voice_xhigh`（秒开再切）：直接打开 `https://chatgpt.com/voice` → 展开底部「调整强度」滑块切换至 `6 极高`（受严格防 Pro 回退保护）。
+   - `voice_xhigh`（直达语音）：副屏先确认小布停止，再打开 `https://chatgpt.com/voice`。只有可核验的旧版语义选项允许切换。已观测到语音但强度待核验时，以 `STARTING` 和 `EFFORT_XHIGH_UNCONFIRMED` 保留会话，控制器仍可请求停止。
 
 ### 3.2 ColorOS 16 / Android 16 (`uid 2000`) Binder 直连契约
 
@@ -124,7 +125,7 @@ flowchart TD
     - `0`：成功；
     - `1`：服务端已连接并受理，但返回 `ERR` 或超时（**Shell 严禁回退重复派发第二次交接**）；
     - `2`：连接失败或对端 UID 校验未通过（未受理，Shell 才允许回退）。
-  - 支持命令：`PING` → `PONG pid=<pid>`；`STOP_VDISPLAY` → `VDISPLAY_STOPPED|VDISPLAY_IDLE|VDISPLAY_STOP_UNCONFIRMED`；`TEST <target>` → `TEST_DONE (target=...)`；`SHUTDOWN` → 先停分发器、挂断虚拟屏、释 Boost、关 Socket、删 PID，再回 `SHUTDOWN_OK`。
+  - 支持 `PING`、`STOP_VDISPLAY`、`TEST <target>` 和 `SHUTDOWN`，应答格式沿用 `PONG pid=<pid>`、`VDISPLAY_STOPPED|VDISPLAY_IDLE|VDISPLAY_STOP_UNCONFIRMED`、`TEST_DONE (target=...)` 和 `SHUTDOWN_OK`。停机时先暂停分发，确认语音及资源回收后才关闭服务。未确认时返回 `VDISPLAY_STOP_UNCONFIRMED` 并保留守护进程供后续查询。
 
 ---
 
@@ -149,7 +150,7 @@ flowchart TD
    - 解法：构造 `VscreenSession` 后先 `attachResources(pm, wl, boostGen)` 再发布 `activeVscreen`；严格区分 `cleanupStarted`（防重入）与 `finished`（`isDone()`），`stopActiveVscreen()` 等待 6.6s 超时不清空引用并返回 `VDISPLAY_STOP_UNCONFIRMED`；按会话代次 `sessionGenSeq` 门控 `vdisplay.state` 写入，防止旧会话 `ENDED` 覆盖新会话。
 7. **Compose 语音按钮 `ACTION_CLICK` 空转坑**：
    - 现象：非 `isClickable()` 节点盲试 `ACTION_CLICK` 会白耗 ~16ms 并触发 `event=accessibility` 后才回退 `injectTap`。
-   - 解法：`tapNode` 仅对 `isClickable()==true` 的节点发 `ACTION_CLICK`，其余直走 `injectTap`（按住时长 18ms）。
+   - 解法：`tapNode` 优先用同一窗口内的可点击节点，也允许尺寸受限且完整包住原控件的祖先。已尝试语义动作时只观察结果。坐标回退要求当代窗口和控件位置仍有效。
 8. **Windows / Git Bash 开发环境坑**：
    - Git Bash 调用 `adb` 必须 `export MSYS_NO_PATHCONV=1`，防止 `/data/local/tmp/...` 被改写成 Windows 路径；
    - [breeno2chatgpt.sh](../breeno2chatgpt.sh) 必须保持纯 **LF** 换行（`.gitattributes` 已约束），否则 Android `mksh` 报语法错误。
@@ -166,6 +167,8 @@ flowchart TD
 | `f06790e`（当前主线） | 异步并行杀小布（消灭 510ms 锁死）+ 3/8 同 dp (`464×1040@210`) + 事件驱动 UIA + 精准 180ms 稳定窗 + `WakeupService` 提前抢跑 + 全边界计时 | **1.99s ~ 2.36s**（含触发至释放全部临时资源的完整边界） | `open=27ms start=81ms uia=112ms home=840ms tap=1027ms fresh=1996ms active=2048ms` |
 
 > 当前剩余 ~2.0 秒中，约 **0.85s** 为 ChatGPT 自身 `MainActivity` 首页渲染、**0.18s** 为防串旧对话安全稳定窗、**0.95s** 为点下语音到 WebRTC 建连录音；本项目的调度与建屏本身已压至 **< 0.1s**。
+
+当前代码中的 `TIMING active` 记录当代语音 UI、档位与匹配前台服务均已确认的时刻。`FRESH_DIAG frame1` 为副屏首次成功 acquire 的图像，`tVoiceSvc` 为首次读到匹配的前台服务。实际录音和 WebRTC 建连时刻需要独立的真机证据。
 
 ---
 
