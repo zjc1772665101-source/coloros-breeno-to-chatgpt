@@ -438,6 +438,84 @@ public class VDisplayHelperTest {
         equal("power", m4.sourceKind);
     }
 
+    private static void voiceInteractionRepair() {
+        String pmGoogle = "1 services found:\n"
+                + "  Service #0:\n"
+                + "    ServiceInfo:\n"
+                + "      name=com.google.android.voiceinteraction.GsaVoiceInteractionService\n"
+                + "      packageName=com.google.android.googlequicksearchbox\n"
+                + "      enabled=true exported=true\n"
+                + "      permission=android.permission.BIND_VOICE_INTERACTION\n"
+                + "      ApplicationInfo:\n"
+                + "        name=com.google.android.apps.gsa.binaries.velvet.app.VelvetMultiprocessRoot_Application\n"
+                + "        packageName=com.google.android.googlequicksearchbox\n";
+        equal("com.google.android.googlequicksearchbox/com.google.android.voiceinteraction.GsaVoiceInteractionService",
+                VDisplayHelper.parseVoiceInteractionComponent("com.google.android.googlequicksearchbox", pmGoogle));
+
+        String pmDisabledThenEnabled = "2 services found:\n"
+                + "  Service #0:\n"
+                + "    ServiceInfo:\n"
+                + "      name=com.example.DisabledService\n"
+                + "      packageName=com.example.assist\n"
+                + "      enabled=false exported=true\n"
+                + "      permission=android.permission.BIND_VOICE_INTERACTION\n"
+                + "  Service #1:\n"
+                + "    ServiceInfo:\n"
+                + "      name=com.example.LiveService\n"
+                + "      packageName=com.example.assist\n"
+                + "      enabled=true exported=true\n"
+                + "      permission=android.permission.BIND_VOICE_INTERACTION\n";
+        equal("com.example.assist/com.example.LiveService",
+                VDisplayHelper.parseVoiceInteractionComponent("com.example.assist", pmDisabledThenEnabled));
+
+        // 未知输出时回退内置映射；非内置未知包返回 null
+        equal("com.openai.chatgpt/com.openai.feature.assistant.impl.AssistantVoiceInteractionService",
+                VDisplayHelper.parseVoiceInteractionComponent("com.openai.chatgpt", ""));
+        equal(true, VDisplayHelper.parseVoiceInteractionComponent("com.unknown.pkg", "") == null);
+
+        // 快路径：已绑定且首次 showSession 成功，不触发自愈
+        AtomicInteger repairCalls = new AtomicInteger();
+        AtomicInteger showCalls = new AtomicInteger();
+        equal(true, VDisplayHelper.invokeVoiceSessionWithRepair("com.google.android.googlequicksearchbox",
+                new VDisplayHelper.VoiceSessionOps() {
+                    @Override public boolean isActiveFor(String pkg) { return true; }
+                    @Override public boolean showSession() { showCalls.incrementAndGet(); return true; }
+                    @Override public boolean repairBinding(String pkg) { repairCalls.incrementAndGet(); return true; }
+                    @Override public void sleepQuietly(long ms) {}
+                    @Override public boolean shouldStop() { return false; }
+                }));
+        equal(0, repairCalls.get());
+        equal(1, showCalls.get());
+
+        // 掉绑定自愈：active 为 false 且冷启动延迟 2 轮才 onReady
+        AtomicInteger repair2 = new AtomicInteger();
+        AtomicInteger show2 = new AtomicInteger();
+        AtomicInteger sleeps2 = new AtomicInteger();
+        equal(true, VDisplayHelper.invokeVoiceSessionWithRepair("com.google.android.googlequicksearchbox",
+                new VDisplayHelper.VoiceSessionOps() {
+                    @Override public boolean isActiveFor(String pkg) { return false; }
+                    @Override public boolean showSession() { return show2.incrementAndGet() >= 3; }
+                    @Override public boolean repairBinding(String pkg) { repair2.incrementAndGet(); return true; }
+                    @Override public void sleepQuietly(long ms) { sleeps2.incrementAndGet(); }
+                    @Override public boolean shouldStop() { return false; }
+                }));
+        equal(1, repair2.get());
+        equal(3, show2.get());
+        equal(2, sleeps2.get());
+
+        // 首次 showSession 失败且自愈也失败时返回 false
+        AtomicInteger repair3 = new AtomicInteger();
+        equal(false, VDisplayHelper.invokeVoiceSessionWithRepair("com.google.android.googlequicksearchbox",
+                new VDisplayHelper.VoiceSessionOps() {
+                    @Override public boolean isActiveFor(String pkg) { return true; }
+                    @Override public boolean showSession() { return false; }
+                    @Override public boolean repairBinding(String pkg) { repair3.incrementAndGet(); return false; }
+                    @Override public void sleepQuietly(long ms) {}
+                    @Override public boolean shouldStop() { return false; }
+                }));
+        equal(1, repair3.get());
+    }
+
     public static void main(String[] args) throws Exception {
         labels();
         effortFlow();
@@ -447,6 +525,7 @@ public class VDisplayHelperTest {
         accessibility();
         safeTapAndHangup();
         daemonHelpers();
-        System.out.println("PASS: effort and cancellation, fresh-chat recheck and Breeno gate, power rollback and generation, display and accessibility, tap and hangup, daemon helpers");
+        voiceInteractionRepair();
+        System.out.println("PASS: effort and cancellation, fresh-chat recheck and Breeno gate, power rollback and generation, display and accessibility, tap and hangup, daemon helpers, voice interaction repair");
     }
 }

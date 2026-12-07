@@ -68,9 +68,11 @@ public class VDisplayHelper {
 
     private static final String CHATGPT_PKG = "com.openai.chatgpt";
     private static final String CHATGPT_MAIN_COMPONENT = CHATGPT_PKG + "/.MainActivity";
+    private static final String CHATGPT_ASSIST_COMPONENT = CHATGPT_PKG + "/com.openai.feature.assistant.impl.AssistantVoiceInteractionService";
     private static final String SPEECH_ASSIST_PKG = "com.heytap.speechassist";
     private static final String WAKEUP_PKG = "com.oplus.ovoicemanager.wakeup";
     private static final String GOOGLE_ASSIST_PKG = "com.google.android.googlequicksearchbox";
+    private static final String GOOGLE_ASSIST_COMPONENT = GOOGLE_ASSIST_PKG + "/com.google.android.voiceinteraction.GsaVoiceInteractionService";
     private static final String GEMINI_ENTRY_COMPONENT = "com.google.android.apps.bard/.shellapp.BardEntryPointActivity";
     private static final String ASSISTANT_ROLE = "android.app.role.ASSISTANT";
     private static final String NEW_CHAT_URL = "https://chatgpt.com/";
@@ -559,6 +561,7 @@ public class VDisplayHelper {
     private static volatile Method sAmGetServices;
     private static volatile Method sAtmStartActivityAsUser;
     private static volatile Method sVisShowSession;
+    private static volatile Method sVisGetActiveService;
     private static volatile Method sRoleGetHolders;
     private static volatile Method sWmIsKeyguardLocked;
     private static volatile Method sDmgGetDisplayInfo;
@@ -637,8 +640,90 @@ public class VDisplayHelper {
             sVisShowSession = vis.getClass().getMethod("showSessionFromSession",
                     Class.forName("android.os.IBinder"), Class.forName("android.os.Bundle"), int.class, String.class);
         } catch (Throwable ignored) {}
+        try {
+            sVisGetActiveService = vis.getClass().getMethod("getActiveServiceComponentName");
+        } catch (Throwable ignored) {}
         sCachedVis = vis;
         return vis;
+    }
+
+    static String defaultVoiceInteractionComponent(String targetPkg) {
+        if (GOOGLE_ASSIST_PKG.equals(targetPkg)) return GOOGLE_ASSIST_COMPONENT;
+        if (CHATGPT_PKG.equals(targetPkg)) return CHATGPT_ASSIST_COMPONENT;
+        return null;
+    }
+
+    static String parseVoiceInteractionComponent(String targetPkg, String pmQueryOutput) {
+        if (targetPkg == null || targetPkg.isEmpty()) return null;
+        if (pmQueryOutput != null && !pmQueryOutput.isEmpty()) {
+            boolean inServiceInfo = false;
+            String svcName = null;
+            String svcPkg = null;
+            boolean enabled = true;
+            boolean hasBindPerm = false;
+            String[] lines = pmQueryOutput.split("\n");
+            for (int i = 0; i <= lines.length; i++) {
+                String line = i < lines.length ? lines[i].trim() : "Service #END";
+                if (line.startsWith("Service #") || line.startsWith("ApplicationInfo:")) {
+                    if (inServiceInfo && targetPkg.equals(svcPkg) && svcName != null && !svcName.isEmpty()
+                            && enabled && hasBindPerm) {
+                        return targetPkg + "/" + svcName;
+                    }
+                    inServiceInfo = false;
+                    if (line.startsWith("Service #")) {
+                        svcName = null;
+                        svcPkg = null;
+                        enabled = true;
+                        hasBindPerm = false;
+                    }
+                    continue;
+                }
+                if ("ServiceInfo:".equals(line)) {
+                    inServiceInfo = true;
+                    svcName = null;
+                    svcPkg = null;
+                    enabled = true;
+                    hasBindPerm = false;
+                    continue;
+                }
+                if (!inServiceInfo) continue;
+                if (line.startsWith("name=")) {
+                    svcName = line.substring("name=".length()).trim();
+                } else if (line.startsWith("packageName=")) {
+                    svcPkg = line.substring("packageName=".length()).trim();
+                } else if (line.contains("enabled=false")) {
+                    enabled = false;
+                } else if (line.startsWith("permission=android.permission.BIND_VOICE_INTERACTION")) {
+                    hasBindPerm = true;
+                }
+            }
+        }
+        return defaultVoiceInteractionComponent(targetPkg);
+    }
+
+    interface VoiceSessionOps {
+        boolean isActiveFor(String targetPkg);
+        boolean showSession();
+        boolean repairBinding(String targetPkg);
+        void sleepQuietly(long ms);
+        boolean shouldStop();
+    }
+
+    static boolean invokeVoiceSessionWithRepair(String targetPkg, VoiceSessionOps ops) {
+        boolean repaired = false;
+        if (!ops.isActiveFor(targetPkg)) {
+            repaired = ops.repairBinding(targetPkg);
+        }
+        if (ops.showSession()) return true;
+        if (!repaired) {
+            repaired = ops.repairBinding(targetPkg);
+        }
+        if (!repaired) return false;
+        for (int attempt = 0; attempt < 8 && !ops.shouldStop(); attempt++) {
+            ops.sleepQuietly(150);
+            if (ops.showSession()) return true;
+        }
+        return false;
     }
 
     private static Object getIRoleManager() throws Exception {
@@ -2394,20 +2479,69 @@ public class VDisplayHelper {
             return false;
         }
 
-        private boolean invokeVoiceSessionFast(String targetPkg) {
-            if (!ensureAssistantRoleFast(targetPkg)) return false;
+        private boolean isActiveVoiceServiceFor(String targetPkg) {
+            try {
+                Object vis = getIVoiceInteractionManagerService();
+                if (sVisGetActiveService != null) {
+                    Object comp = sVisGetActiveService.invoke(vis);
+                    if (comp == null) return false;
+                    Object pkg = comp.getClass().getMethod("getPackageName").invoke(comp);
+                    return targetPkg.equals(pkg);
+                }
+            } catch (Throwable ignored) {}
+            // 反射不可用时不阻断快路径，由 showSession 失败后再触发自愈
+            return true;
+        }
+
+        private boolean showVoiceSessionOnce() {
             try {
                 Object vis = getIVoiceInteractionManagerService();
                 if (sVisShowSession != null) {
-                    boolean ok = Boolean.TRUE.equals(sVisShowSession.invoke(vis, null, null, VOICE_SESSION_FLAGS, null));
-                    if (ok) return true;
-                    logMain("原生 VoiceSession 未返回 true");
-                    return false;
+                    return Boolean.TRUE.equals(sVisShowSession.invoke(vis, null, null, VOICE_SESSION_FLAGS, null));
                 }
             } catch (Throwable ignored) {}
             CommandResult r = execOut(() -> sStopRequested, nowMillis() + 3000,
                     "service", "call", "voiceinteraction", "3", "null", "i32", "0", "i32", String.valueOf(VOICE_SESSION_FLAGS), "i32", "-1");
             return r.ok() && r.output.contains("00000000 00000001");
+        }
+
+        private boolean repairVoiceInteractionBinding(String targetPkg) {
+            CommandResult q = execOut(() -> sStopRequested, nowMillis() + 1500,
+                    "pm", "query-services", "-a", "android.service.voice.VoiceInteractionService", targetPkg);
+            String component = parseVoiceInteractionComponent(targetPkg, q.ok() ? q.output : "");
+            if (component == null || component.isEmpty()) {
+                logMain("无法解析 VoiceInteractionService 组件：" + targetPkg);
+                return false;
+            }
+            logMain("检测到 VoiceInteractionService 未绑定，自动修复 -> " + component);
+            execOut(() -> sStopRequested, nowMillis() + 1500, "settings", "put", "secure", "assistant", component);
+            CommandResult putVis = execOut(() -> sStopRequested, nowMillis() + 1500,
+                    "settings", "put", "secure", "voice_interaction_service", component);
+            if (!putVis.ok()) {
+                logMain("写入 voice_interaction_service 失败：" + component);
+                return false;
+            }
+            long deadline = nowMillis() + 1200;
+            while (!sStopRequested && nowMillis() < deadline) {
+                if (sVisGetActiveService != null && isActiveVoiceServiceFor(targetPkg)) return true;
+                try { Thread.sleep(80); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+            }
+            return true;
+        }
+
+        private boolean invokeVoiceSessionFast(String targetPkg) {
+            if (!ensureAssistantRoleFast(targetPkg)) return false;
+            boolean ok = invokeVoiceSessionWithRepair(targetPkg, new VoiceSessionOps() {
+                @Override public boolean isActiveFor(String pkg) { return isActiveVoiceServiceFor(pkg); }
+                @Override public boolean showSession() { return showVoiceSessionOnce(); }
+                @Override public boolean repairBinding(String pkg) { return repairVoiceInteractionBinding(pkg); }
+                @Override public void sleepQuietly(long ms) {
+                    try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                }
+                @Override public boolean shouldStop() { return sStopRequested || Thread.currentThread().isInterrupted(); }
+            });
+            if (!ok) logMain("原生 VoiceSession 未返回 true");
+            return ok;
         }
 
         private void cancelMainFlow() {

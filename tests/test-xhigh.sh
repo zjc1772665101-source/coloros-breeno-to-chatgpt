@@ -396,3 +396,53 @@ EOF
     if [ "$stage" != . ]; then [ ! -d "$stage" ] || fail "successful staging directory was retained"; fi
 )
 echo "PASS: installer validates staging, keeps backups, continues after old stop failure and rolls back failed readiness"
+
+(
+    repair_root=$work_dir/vis-repair
+    mkdir -p "$repair_root"
+    settings_log=$repair_root/settings.log
+    calls_file=$repair_root/service_calls
+    printf '0\n' > "$calls_file"
+    cmd() {
+        if [ "$1" = role ] && [ "$2" = get-role-holders ]; then
+            printf 'com.google.android.googlequicksearchbox\n'
+            return 0
+        fi
+        fail "unexpected cmd: $*"
+    }
+    pm() {
+        cat <<'EOF'
+1 services found:
+  Service #0:
+    ServiceInfo:
+      name=com.google.android.voiceinteraction.GsaVoiceInteractionService
+      packageName=com.google.android.googlequicksearchbox
+      enabled=true exported=true
+      permission=android.permission.BIND_VOICE_INTERACTION
+      ApplicationInfo:
+        name=com.google.android.apps.gsa.binaries.velvet.app.VelvetMultiprocessRoot_Application
+        packageName=com.google.android.googlequicksearchbox
+EOF
+    }
+    settings() {
+        printf '%s\n' "$*" >> "$settings_log"
+        return 0
+    }
+    sleep() { :; }
+    service() {
+        n=$(cat "$calls_file")
+        n=$((n + 1))
+        printf '%s\n' "$n" > "$calls_file"
+        if [ "$n" -lt 3 ]; then
+            printf 'Result: Parcel(00000000 00000000)\n'
+        else
+            printf 'Result: Parcel(00000000 00000001)\n'
+        fi
+    }
+    assert_equal "$(resolve_voice_interaction_component com.google.android.googlequicksearchbox)" \
+        'com.google.android.googlequicksearchbox/com.google.android.voiceinteraction.GsaVoiceInteractionService'
+    invoke_voice_session com.google.android.googlequicksearchbox
+    assert_equal "$(cat "$calls_file")" 3
+    grep -Fxq 'put secure voice_interaction_service com.google.android.googlequicksearchbox/com.google.android.voiceinteraction.GsaVoiceInteractionService' "$settings_log"
+)
+echo "PASS: invoke_voice_session repairs empty voice_interaction_service and retries until ready"

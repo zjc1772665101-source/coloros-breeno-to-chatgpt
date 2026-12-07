@@ -171,13 +171,65 @@ wait_for_assistant_role() {
     done
 }
 
+resolve_voice_interaction_component() {
+    role_pkg=$1
+    svc_comp=$(timeout -k 0.1 1.5 pm query-services -a android.service.voice.VoiceInteractionService "$role_pkg" 2>/dev/null | awk -v pkg="$role_pkg" '
+        function emit() {
+            if (in_svc && svc_pkg == pkg && svc_name != "" && enabled && has_perm) {
+                print pkg "/" svc_name
+                found = 1
+                exit 0
+            }
+        }
+        /^[[:space:]]*Service #/ { emit(); in_svc = 0; svc_name = ""; svc_pkg = ""; enabled = 1; has_perm = 0; next }
+        /^[[:space:]]*ApplicationInfo:/ { emit(); in_svc = 0; next }
+        /^[[:space:]]*ServiceInfo:/ { in_svc = 1; svc_name = ""; svc_pkg = ""; enabled = 1; has_perm = 0; next }
+        in_svc && /^[[:space:]]*name=/ { sub(/^[[:space:]]*name=/, ""); sub(/\r$/, ""); svc_name = $0; next }
+        in_svc && /^[[:space:]]*packageName=/ { sub(/^[[:space:]]*packageName=/, ""); sub(/\r$/, ""); svc_pkg = $0; next }
+        in_svc && /enabled=false/ { enabled = 0; next }
+        in_svc && /^[[:space:]]*permission=android\.permission\.BIND_VOICE_INTERACTION/ { has_perm = 1; next }
+        END { if (!found) emit() }
+    ')
+    if [ -n "$svc_comp" ]; then
+        printf '%s\n' "$svc_comp"
+        return 0
+    fi
+    case "$role_pkg" in
+        com.google.android.googlequicksearchbox) printf 'com.google.android.googlequicksearchbox/com.google.android.voiceinteraction.GsaVoiceInteractionService\n' ;;
+        "$CHATGPT_PKG") printf '%s/com.openai.feature.assistant.impl.AssistantVoiceInteractionService\n' "$CHATGPT_PKG" ;;
+        *) return 1 ;;
+    esac
+}
+
+call_voice_session_once() {
+    VOICE_SESSION_LAST_OUT=$(timeout -k 0.5 5 service call voiceinteraction "$VOICE_SESSION_TX_CODE" null i32 0 i32 "$VOICE_SESSION_FLAGS" i32 -1 2>&1) || return 1
+    case "$VOICE_SESSION_LAST_OUT" in
+        *"00000000 00000001"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+repair_voice_interaction_binding() {
+    svc_comp=$(resolve_voice_interaction_component "$1") || return 1
+    log_msg "检测到 VoiceInteractionService 未绑定，自动修复 -> $svc_comp"
+    timeout -k 0.1 1.5 settings put secure assistant "$svc_comp" >/dev/null 2>&1 || :
+    timeout -k 0.1 1.5 settings put secure voice_interaction_service "$svc_comp" >/dev/null 2>&1 || return 1
+    return 0
+}
+
 invoke_voice_session() {
     ensure_assistant_role "$1" || return 1
-    out=$(timeout -k 0.5 5 service call voiceinteraction "$VOICE_SESSION_TX_CODE" null i32 0 i32 "$VOICE_SESSION_FLAGS" i32 -1 2>&1) || return 1
-    case "$out" in
-        *"00000000 00000001"*) return 0 ;;
-        *) log_msg "原生 VoiceSession 未返回 true：$out"; return 1 ;;
-    esac
+    if call_voice_session_once; then return 0; fi
+    if repair_voice_interaction_binding "$1"; then
+        retry=0
+        while [ "$retry" -lt 8 ]; do
+            sleep 0.15
+            if call_voice_session_once; then return 0; fi
+            retry=$((retry + 1))
+        done
+    fi
+    log_msg "原生 VoiceSession 未返回 true：${VOICE_SESSION_LAST_OUT:-}"
+    return 1
 }
 
 launch_voice_link() {
