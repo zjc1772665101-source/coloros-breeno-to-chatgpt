@@ -10,11 +10,12 @@
 
 - **真正免 Root**。仅使用标准 ADB / Shizuku（`shell uid 2000`），随时停止事件转发。数字助理角色和音频 AppOp 的恢复见「完全卸载与还原」。
 - **息屏锁屏直接开麦（无需解锁）**：绕开普通 Activity 无法穿透锁屏的限制，直接触发 Android 系统原生 `VoiceInteractionSession` 锁屏浮层。
-- **零额外麦克风耗电**。平时由手机原厂低功耗 DSP 听唤醒词。后台读取 `logcat` 的 4 个 tag，按发送者 UID 和 5 类规则归因。语音和电源键分别按单调时钟防抖，重连时沿用各自的防抖时间。
+- **待机不额外开麦**。平时由手机原厂低功耗 DSP 听唤醒词。后台读取 `logcat` 的 4 个 tag，按发送者 UID 和事件规则归因。语音和电源键分别按单调时钟防抖，重连时沿用各自的防抖时间。
+- **[Dot 电话](#dot-电话)**。在临时虚拟屏呼叫当前 Dot。安装可选的[离线挂断模块](#安装-dot-离线挂断模块)后，接通时说「挂断电话」即可结束。未安装时仍可使用控制器挂断。
 - **100% 源码透明、零联网**：守护脚本（[breeno2chatgpt.sh](breeno2chatgpt.sh)）和手机端控制面板（[controller/ChatGPT语音唤醒控制器.js](controller/ChatGPT语音唤醒控制器.js)）均在本地运行，脚本本身不发送网络请求。
 - **4 场景独立路由（语音唤醒 / 电源键 × 解锁后 / 锁屏时）**：
-  - CLI 为每个场景提供 5 个目标。界面在「解锁后」提供全部 5 项（含「ChatGPT 后台」，前台不切走当前应用，在隐形虚拟屏后台运行 6 极高纯语音），「锁屏时」提供 ChatGPT 浮层、Gemini 浮层、ChatGPT 锁屏极高和原厂小布 4 项。
-  - 选择 `ChatGPT 后台` / `ChatGPT 锁屏极高`（`chatgpt_vscreen`）时，由 100% 开源的本地 `vdisplay.dex`（`uid 2000` 常驻休眠热引擎，空闲 0 虚拟屏、0 WakeLock、~0% CPU）通过系统 Binder 直连按需创建与主屏同逻辑 dp 的 1/2 隐形 `FLAG_ALWAYS_UNLOCKED` 虚拟屏（无系统装饰栏、无转场动画，启动期瞬时 Boost 并在开麦后立刻释放），前台不打断当前应用（锁屏时保持主屏息屏）并自动核对 `6 极高`。通话中可再次触发或在控制器挂断，切入主屏 ChatGPT 时自动接管并释放虚拟屏；
+  - CLI 支持 6 个目标。控制器在解锁时提供全部 6 项，锁屏时隐藏 ChatGPT 全屏。
+  - `ChatGPT 后台` / `ChatGPT 锁屏极高`（`chatgpt_vscreen`）按需创建临时虚拟屏，尽量保持主屏应用和锁屏状态。系统会核对极高档位，无法确认时会在控制器提示。Dot 电话不切换档位。
   - 不影响「电源键 + 音量上」正常关机/重启，手动点击桌面「小布助手」图标完全不拦截。
 - **手机端一键脱离电脑管理**：首次部署后拔线即可常驻运行；搭配 `Shizuku` + `AutoJs6` 桌面快捷方式，随时一键启停、查看实时状态/日志、切换 ChatGPT/Gemini、调整交接延迟，手机重启后 5 秒即可脱离电脑恢复。
 
@@ -43,6 +44,8 @@ flowchart LR
     F --> G["ChatGPT / Gemini 原生浮层"]
     F --> H["ChatGPT 主屏语音"]
     F --> I["ChatGPT 虚拟屏语音"]
+    F --> K["Dot 电话"]
+    K --> L["可选离线口令挂断"]
     H --> J["DEX 按需使用 UiAutomation"]
     I --> J
 ```
@@ -56,7 +59,7 @@ flowchart LR
 | 机型 | OnePlus Ace 2 (`PHK110`, 国行版) |
 | 系统 | ColorOS 16.0.0 / Android 16 (SDK 36) / 构建号 `PHK110_16.0.5.1301(CN01)` |
 | 小布助手 | `com.heytap.speechassist` 13.4.3 |
-| ChatGPT | `com.openai.chatgpt` 1.2026.328 |
+| ChatGPT | `com.openai.chatgpt` 1.2026.328，Dot 电话测试使用 1.2026.335 中文界面 |
 | 权限环境 | **未 Root**，Shizuku v13/v14 (`uid 2000`)。控制器需 AutoJs6 6.4.0+ |
 | 既有版本实机结果 | 亮屏解锁语音唤醒 ✅ / 息屏锁屏免解锁直接开麦 ✅ / 长按电源键 ✅ / ChatGPT ⇄ Gemini 一键热切 ✅ / 手动点小布不误伤 ✅ |
 
@@ -72,6 +75,7 @@ flowchart LR
 ```text
 coloros-breeno-to-chatgpt/
 ├── breeno2chatgpt.sh                       # 手机端核心守护脚本（运行于 /data/local/tmp/）
+├── dot-kws/                               # 可选的 Dot 离线口令识别、词表及构建脚本
 ├── vdisplay/
 │   ├── VDisplayHelper.java                 # 100% 开源免解锁虚拟屏助手源码（uid 2000）
 │   ├── build.sh                            # 本地重新编译脚本（javac + D8）
@@ -171,7 +175,7 @@ WAKEUP_UID=10075
 3. 以后点击桌面图标即可打开 **无框物理液态玻璃控制中心（AGSL GPU Shader）**：
    - **自定义壁纸与实时光学折射**。点右上角「背景」从相册选图，或切换玻璃卡片的「极清透」「轻磨砂 (推荐)」「奶油柔焦」效果。背景原图保持清晰，也可恢复纯净单色背景。
    - **主状态卡**显示运行状态、PID 和四场景路由摘要。主按钮在「启动四场景助理转发」与「停止助理转发」之间切换，右侧按钮按虚拟屏状态显示「重启」「取消启动」「挂断语音」或「正在挂断...」。
-   - **语音唤醒和长按电源键**各有「解锁后」与「锁屏时」页签。解锁后可直接选择 ChatGPT 浮层、Gemini 浮层、ChatGPT 全屏、**ChatGPT 后台（不切前台，可同时使用其他应用）**和原厂小布；锁屏时提供 ChatGPT 浮层、Gemini 浮层、ChatGPT 锁屏极高和原厂小布。用「测试解锁」或「测试锁屏」触发选定场景。
+   - **语音唤醒和长按电源键**各有「解锁后」与「锁屏时」页签。两页都可选择 ChatGPT 浮层、Gemini 浮层、ChatGPT 后台（锁屏时显示为「ChatGPT 锁屏极高」）、Dot 电话和原厂小布，解锁后还可选 ChatGPT 全屏。用「测试解锁」或「测试锁屏」触发选定路由。测试按钮不会改变真实锁屏状态。
    - **ChatGPT 思考强度（xhigh）**可选「首轮极高」「秒开再切」或「默认 /voice」。
    - **体验微调 & 运行日志**：原生滑块调节麦克风交接延迟（`0.10s ~ 0.60s`），一屏查看并复制实时日志。
 
@@ -187,7 +191,7 @@ WAKEUP_UID=10075
 
 DEX 按需连接 `UiAutomation`，以约 110ms 的节奏观察控件树。引擎确认底部「调整强度」的选中档位后才报告切换成功。遇到 Pro 或档位无法确认时，会尝试恢复安全低档。无法确认新聊天时，「首轮极高」流程会停止。缺少 DEX 或 `app_process64` 时，主屏语音直接打开 `/voice`，虚拟屏目标回退到 ChatGPT 原生浮层。
 
-虚拟屏建连时有 8 秒重复触发保护。状态为 `ACTIVE` 时再次触发会挂断，保护期后再次触发可取消建连。控制器也可直接挂断或取消。`status` 显示 `VDISPLAY=STARTING|ACTIVE|STOPPING|IDLE`，运行时附带 PID 和显示 ID，有原因时另输出 `VDISPLAY_REASON`。若系统仍有语音服务或检查未完成，`stop-vdisplay` 会以 `VDISPLAY_STOP_UNCONFIRMED` 退出。
+虚拟屏处于 `STARTING` 时有 12 秒重复触发保护，初始化尚未完成时也会略过重复触发。状态为 `ACTIVE` 时再次触发虚拟屏路由可挂断。控制器可直接挂断或取消。`status` 显示 `VDISPLAY=STARTING|ACTIVE|STOPPING|IDLE`，运行时附带 PID 和显示 ID，有原因时另输出 `VDISPLAY_REASON`。若系统仍有语音服务或检查未完成，`stop-vdisplay` 会以 `VDISPLAY_STOP_UNCONFIRMED` 退出。
 
 ---
 
@@ -216,6 +220,31 @@ adb shell "sh /data/local/tmp/breeno2chatgpt.sh stop && rm -rf /data/local/tmp/b
 ---
 
 ## 命令行参考（ADB / Shizuku 终端）
+
+### Dot 电话
+
+在 AutoJs6 控制器中选择语音或电源键，再选择解锁或锁屏，点击「Dot 电话」。它会在临时虚拟屏打开 ChatGPT 的 `/dots`，呼叫当前 Dot。首次使用请先在 ChatGPT 中完成 Dot 设置和麦克风授权。通话会使用现有 Dot 上下文，不执行新聊天或极高档位切换。
+
+接通后说 **「挂断电话」**。需先安装下方的离线模块。控制器可随时点「取消启动」或「挂断语音」，也可执行 `stop-vdisplay`。通话期间系统可能暂停「你好小布」唤醒。按钮识别基于 Android 中文版 1.2026.335，无法确认时停止，不自动改拨普通语音。
+
+#### 安装 Dot 离线挂断模块
+
+基础安装脚本只安装守护程序与控制器。另在项目根目录执行以下命令。本模块针对 ARM64 Android 16，构建需 JDK 及配置好 `ANDROID_SDK_ROOT` 的 Android SDK 36、Build Tools 36.0.0。Windows 可用 Git Bash。更新模块时先结束通话。
+
+```bash
+bash dot-kws/build.sh
+export MSYS_NO_PATHCONV=1
+adb shell 'umask 077; mkdir -p /data/local/tmp/breeno-dot-kws'
+adb push dot-kws/build/payload/. /data/local/tmp/breeno-dot-kws/
+```
+
+构建脚本下载并校验 sherpa-onnx 1.12.23、WenetSpeech 3.3M 中文关键词模型和 Kotlin 运行库。更新本版守护程序时请同步更新识别模块。仅在 Dot 虚拟屏呼叫界面和本轮服务均确认后，独立进程开始加载模型。确认 ChatGPT 使用麦克风且通话仍属本轮后才开始采音。识别在本地完成，不保存录音。Dot 通话本身仍通过网络传输语音。口令没有声纹验证，附近的人或扬声器也可能触发。
+
+若 12 秒后仍未开麦，控制器会显示 `DOT_WAITING_MIC`，最多等到第 45 秒，超时后保留手动挂断。日志 `DOT_TIMING` 中的 `tap`、`service`、`micObserved` 都从本轮触发开始计时，单位为毫秒，依次表示点击返回、确认通话界面和服务、观察到录音权限正在使用。它们无法判断对方何时回答。
+
+刷新控制器或执行 `status` 查看状态。`DOT_CALL_STARTED` 表示已进入呼叫界面，`DOT_LISTENING` 表示离线识别就绪，`DOT_MANUAL_ONLY` 表示请用控制器挂断，`DOT_VOICE_HANGUP` 表示已通过口令结束。通话结束或移交主屏后识别进程退出。若要临时停用，在模块目录创建空文件 `disabled`，将其改名即可恢复，下次通话生效。
+
+例如 `sh /data/local/tmp/breeno2chatgpt.sh set-route power locked dot_call`，将最后的目标换成 `off` 可恢复原厂电源键行为。
 
 ```bash
 sh /data/local/tmp/breeno2chatgpt.sh start                       # 启动后台守护
@@ -301,7 +330,7 @@ adb shell "sh /data/local/tmp/breeno2chatgpt.sh status"
 
 ## 安全与隐私声明
 
-- 本项目全部代码公开透明，**零联网、零统计、零广告、零录音权限**。
+- 守护程序与控制器不上传录音。可选的 Dot 离线挂断模块使用系统 shell 的录音权限，通话期间在本机识别口令，不保存音频。构建时会下载依赖。ChatGPT、Dot 和 Gemini 的在线语音由相应应用处理。
 - `logcat` 规则只处理 `ActivityTaskManager`、`ActivityManager`、`PowerManagerService` 和 `KEYLOG_SinglePowerKeyMonitor`。运行日志保留触发规则、路由和诊断结果，超过 300 行自动截断。
 - 所有操作均在 `shell (uid 2000)` 权限边界内完成。恢复系统助理角色和音频 AppOp 的操作见卸载步骤。
 

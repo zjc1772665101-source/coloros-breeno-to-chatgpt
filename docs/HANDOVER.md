@@ -51,6 +51,9 @@ flowchart TD
     RT -->|chatgpt_session / gemini_session| VIS["Binder 直连 IRoleManager + IVoiceInteractionManagerService#3"]
     RT -->|chatgpt_voice| MAIN["主屏全屏 app_xhigh / voice_xhigh / off"]
     RT -->|chatgpt_vscreen| VS["按需 3/8 同 dp 隐形虚拟屏 + 并行异步杀小布 + 事件驱动 UIA"]
+    RT -->|dot_call| DOT["临时虚拟屏打开 /dots，核对当前 Dot 与唯一通话入口"]
+    DOT --> CALL["确认通话界面和 AgentVoiceForegroundService"]
+    CALL --> KWS["可选的本地挂断识别，按本轮通话生命周期运行"]
     VS --> ACT["当代语音 UI、极高与前台服务确认 -> 释放 UIA / Boost / WakeLock"]
 ```
 
@@ -128,6 +131,13 @@ flowchart TD
   - 支持 `PING`、`STOP_VDISPLAY`、`TEST <target>` 和 `SHUTDOWN`，应答格式沿用 `PONG pid=<pid>`、`VDISPLAY_STOPPED|VDISPLAY_IDLE|VDISPLAY_STOP_UNCONFIRMED`、`TEST_DONE (target=...)` 和 `SHUTDOWN_OK`。停机时先暂停分发，确认语音及资源回收后才关闭服务。未确认时返回 `VDISPLAY_STOP_UNCONFIRMED` 并保留守护进程供后续查询。
 
 ---
+
+### Dot 电话的验证边界
+
+- `dot_call` 使用 ChatGPT 当前 Dot 的上下文。普通语音使用的 `VoiceModeForegroundService` 无法证明 Dot 已开麦，也无法确认 Dot 已经挂断。测试普通语音和 Dot 时分别检查对应的服务。
+- `DOT_CALL_STARTED` 只代表已看到通话控件和本轮前台服务。接听可能晚几秒。比较启动耗时时，分别记录打开页面、通话服务启动、ChatGPT 实际开麦和离线识别开始采音。不要把点击回执或 `TEST_DONE` 当作接通。
+- [离线挂断模块](../README.md#安装-dot-离线挂断模块)需要独立构建。使用 `VOICE_RECOGNITION`，真机验证时检查两路录音均未被系统静音。PHK110 上第二路使用 `VOICE_COMMUNICATION` 时曾导致第一路静音。系统原厂唤醒在通话期间可能暂停。
+- 回归时覆盖缺少模块、呼叫中取消、接通后口令挂断、手动挂断、通话转到主屏和自然结束。结束后检查 `VDISPLAY`、录音状态和识别子进程。切勿把聊天文本、用户标识、带参数的深链或原始音频写入诊断日志。
 
 ## 4. 关键踩坑实录（切勿重踩！）
 

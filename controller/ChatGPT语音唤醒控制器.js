@@ -532,6 +532,13 @@ ui.layout(
                                 <text id="v_chatgpt_vscreen_s" text="不切前台 · 同时用别的应用" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
                             </vertical>
                         </horizontal>
+                        <vertical id="v_dot_call" w="*" marginTop="8dp" padding="16dp 12dp" clickable="true">
+                            <horizontal gravity="center_vertical">
+                                <text id="v_dot_call_t" text="Dot 电话" textSize="13sp" textStyle="bold" textColor="#F8FAFC" />
+                                <text id="v_dot_call_s" text="后台通话 · 说「挂断电话」结束" textSize="11sp" textColor="#94A3B8" marginLeft="10dp" layout_weight="1" />
+                                <view id="v_dot_call_dot" w="6dp" h="6dp" visibility="invisible" />
+                            </horizontal>
+                        </vertical>
                         <vertical id="v_off" w="*" marginTop="8dp" padding="16dp 12dp" clickable="true">
                             <horizontal gravity="center_vertical">
                                 <text id="v_off_t" text="原厂小布" textSize="13sp" textStyle="bold" textColor="#F8FAFC" />
@@ -589,6 +596,13 @@ ui.layout(
                                 <text id="p_chatgpt_vscreen_s" text="不切前台 · 同时用别的应用" textSize="11sp" textColor="#94A3B8" marginTop="3dp" />
                             </vertical>
                         </horizontal>
+                        <vertical id="p_dot_call" w="*" marginTop="8dp" padding="16dp 12dp" clickable="true">
+                            <horizontal gravity="center_vertical">
+                                <text id="p_dot_call_t" text="Dot 电话" textSize="13sp" textStyle="bold" textColor="#F8FAFC" />
+                                <text id="p_dot_call_s" text="后台通话 · 说「挂断电话」结束" textSize="11sp" textColor="#94A3B8" marginLeft="10dp" layout_weight="1" />
+                                <view id="p_dot_call_dot" w="6dp" h="6dp" visibility="invisible" />
+                            </horizontal>
+                        </vertical>
                         <vertical id="p_off" w="*" marginTop="8dp" padding="16dp 12dp" clickable="true">
                             <horizontal gravity="center_vertical">
                                 <text id="p_off_t" text="原厂小布" textSize="13sp" textStyle="bold" textColor="#F8FAFC" />
@@ -678,8 +692,8 @@ ui.summary_power.setBackground(makeTrueLiquidGlass(ui.summary_power, 18, 0.0, ge
 
 // 为 10 个磁贴预先绑定「未选中轻玻璃」与「选中聚焦亮玻璃」两套光学实例（完全玻璃态，无实心黑/白块！）
 const tileIds = [
-    "v_chatgpt_session", "v_gemini_session", "v_chatgpt_voice", "v_chatgpt_vscreen", "v_off",
-    "p_chatgpt_session", "p_gemini_session", "p_chatgpt_voice", "p_chatgpt_vscreen", "p_off"
+    "v_chatgpt_session", "v_gemini_session", "v_chatgpt_voice", "v_chatgpt_vscreen", "v_dot_call", "v_off",
+    "p_chatgpt_session", "p_gemini_session", "p_chatgpt_voice", "p_chatgpt_vscreen", "p_dot_call", "p_off"
 ];
 const sceneTabIds = [
     "v_scene_unlocked", "v_scene_locked",
@@ -1153,8 +1167,8 @@ function applyTextTheme() {
 [
     ui.btn_bg, ui.btn_theme, ui.btn_refresh, ui.btn_toggle, ui.btn_restart,
     ui.btn_test_voice, ui.btn_test_power, ui.btn_copy_log,
-    ui.v_chatgpt_session, ui.v_gemini_session, ui.v_chatgpt_voice, ui.v_chatgpt_vscreen, ui.v_off,
-    ui.p_chatgpt_session, ui.p_gemini_session, ui.p_chatgpt_voice, ui.p_chatgpt_vscreen, ui.p_off
+    ui.v_chatgpt_session, ui.v_gemini_session, ui.v_chatgpt_voice, ui.v_chatgpt_vscreen, ui.v_dot_call, ui.v_off,
+    ui.p_chatgpt_session, ui.p_gemini_session, ui.p_chatgpt_voice, ui.p_chatgpt_vscreen, ui.p_dot_call, ui.p_off
 ].forEach(attachSubtleTouch);
 
 applyBackgroundImage();
@@ -1214,6 +1228,7 @@ function delayToProgress(delayStr) {
 }
 
 function shortLabel(target) {
+    if (target === "dot_call") return "Dot 电话";
     if (target === "chatgpt_session") return "ChatGPT 浮层";
     if (target === "gemini_session" || target === "gemini") return "Gemini 浮层";
     if (target === "chatgpt_voice") return "ChatGPT 全屏";
@@ -1295,7 +1310,8 @@ function renderUi() {
         const hangingUp = state.shizukuOk && state.vdisplayStopping;
         ui.btn_restart.setEnabled(!hangingUp);
         ui.btn_restart.setBackground(canHangup || hangingUp ? hangupGlass : restartGlass);
-        ui.btn_restart_t.setText(hangingUp ? "正在挂断..." : (canHangup ? (state.vdisplayActive ? "挂断语音" : "取消启动") : "重启"));
+        const effortPending = state.vdisplayStarting && state.vdisplayReason === "EFFORT_XHIGH_UNCONFIRMED";
+        ui.btn_restart_t.setText(hangingUp ? "正在挂断..." : (canHangup ? (state.vdisplayActive || effortPending ? "挂断语音" : "取消启动") : "重启"));
         ui.btn_restart_t.setTextColor(LGColor.parseColor(canHangup && dark ? "#FFFFFF"
             : (dark ? "#F8FAFC" : "#0F172A")));
 
@@ -1371,7 +1387,13 @@ function renderUi() {
         else if (state.vdisplayStarting) statusDetail = "虚拟屏正在启动";
         else if (state.vdisplayStopping) statusDetail = "正在结束虚拟屏语音";
         if (state.vdisplayReason === "HANGUP_UNCONFIRMED") statusDetail = "未确认虚拟屏语音已挂断";
-        else if (state.vdisplayActive && state.vdisplayReason === "EFFORT_XHIGH_UNCONFIRMED") statusDetail += " · 极高档位未确认";
+        else if (state.vdisplayActive && state.vdisplayReason === "DOT_LISTENING") statusDetail = "Dot 通话中 · 说「挂断电话」即可结束";
+        else if (state.vdisplayActive && state.vdisplayReason === "DOT_MANUAL_ONLY") statusDetail = "Dot 通话中 · 离线识别不可用，请点挂断";
+        else if (state.vdisplayActive && state.vdisplayReason === "DOT_CALL_STARTED") statusDetail = "Dot 正在连接 · 可点挂断";
+        else if (state.vdisplayActive && state.vdisplayReason === "DOT_WAITING_MIC") statusDetail = "Dot 仍未开麦 · 继续等待或点挂断";
+        else if (!state.vdisplayActive && state.vdisplayReason === "DOT_VOICE_HANGUP") statusDetail = "已通过口令挂断 Dot 电话";
+        else if (effortPending) statusDetail = "已进入语音界面 · 极高档位未确认";
+        else if (!state.vdisplayActive && state.vdisplayReason === "DOT_SESSION_REPLACED") statusDetail = "Dot 通话已切换 · 本次监听已退出";
         else if (state.vdisplayReason === "HANDOFF_TO_MAIN_DISPLAY") statusDetail = "语音已转到主屏 · " + statusDetail;
         ui.status_subline.setText(statusDetail);
 
@@ -1385,6 +1407,7 @@ function renderUi() {
         paintTile("v_gemini_session", activeVoiceTarget === "gemini_session");
         paintTile("v_chatgpt_voice", activeVoiceTarget === "chatgpt_voice");
         paintTile("v_chatgpt_vscreen", activeVoiceTarget === "chatgpt_vscreen");
+        paintTile("v_dot_call", activeVoiceTarget === "dot_call");
         paintTile("v_off", activeVoiceTarget === "off");
 
         const activePowerTarget = getEntrySceneTarget("power", powerScene);
@@ -1392,6 +1415,7 @@ function renderUi() {
         paintTile("p_gemini_session", activePowerTarget === "gemini_session");
         paintTile("p_chatgpt_voice", activePowerTarget === "chatgpt_voice");
         paintTile("p_chatgpt_vscreen", activePowerTarget === "chatgpt_vscreen");
+        paintTile("p_dot_call", activePowerTarget === "dot_call");
         paintTile("p_off", activePowerTarget === "off");
 
         if (!trackingDelay && pendingDelay === null) {
@@ -1412,7 +1436,7 @@ function readStatus(out) {
     const fields = status[2] || "";
     const routes = (headerPart.match(/^ROUTES[ \t]+([^\r\n]*)$/m) || [])[1] || "";
     const readTarget = (line, key) => {
-        const match = line.match(new RegExp("(?:^| )" + key + "=(chatgpt_session|gemini_session|chatgpt_voice|chatgpt_vscreen|off)(?: |$)"));
+        const match = line.match(new RegExp("(?:^| )" + key + "=(chatgpt_session|gemini_session|chatgpt_voice|chatgpt_vscreen|dot_call|off)(?: |$)"));
         return match ? match[1] : "";
     };
     const fallbackVoice = readTarget(fields, "voice") || "chatgpt_voice";
@@ -1643,12 +1667,14 @@ ui.v_chatgpt_session.click(() => setRouteTarget("voice", voiceScene, "chatgpt_se
 ui.v_gemini_session.click(() => setRouteTarget("voice", voiceScene, "gemini_session"));
 ui.v_chatgpt_voice.click(() => setRouteTarget("voice", voiceScene, "chatgpt_voice"));
 ui.v_chatgpt_vscreen.click(() => setRouteTarget("voice", voiceScene, "chatgpt_vscreen"));
+ui.v_dot_call.click(() => setRouteTarget("voice", voiceScene, "dot_call"));
 ui.v_off.click(() => setRouteTarget("voice", voiceScene, "off"));
 
 ui.p_chatgpt_session.click(() => setRouteTarget("power", powerScene, "chatgpt_session"));
 ui.p_gemini_session.click(() => setRouteTarget("power", powerScene, "gemini_session"));
 ui.p_chatgpt_voice.click(() => setRouteTarget("power", powerScene, "chatgpt_voice"));
 ui.p_chatgpt_vscreen.click(() => setRouteTarget("power", powerScene, "chatgpt_vscreen"));
+ui.p_dot_call.click(() => setRouteTarget("power", powerScene, "dot_call"));
 ui.p_off.click(() => setRouteTarget("power", powerScene, "off"));
 
 Object.keys(xhighOptions).forEach(mode => {

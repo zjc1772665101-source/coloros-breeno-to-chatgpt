@@ -23,7 +23,7 @@ ASSISTANT_ROLE=android.app.role.ASSISTANT
 
 normalize_target() {
     case "$1" in
-        chatgpt_session|gemini_session|chatgpt_voice|chatgpt_vscreen|off) printf '%s\n' "$1" ;;
+        chatgpt_session|gemini_session|chatgpt_voice|chatgpt_vscreen|dot_call|off) printf '%s\n' "$1" ;;
         gemini) printf 'gemini_session\n' ;;
         *) printf '%s\n' "$2" ;;
     esac
@@ -364,7 +364,7 @@ stop_vdisplay() {
         [ "$vreason" = HANGUP_UNCONFIRMED ] || return 0
         if services=$(timeout -k 0.1 2 dumpsys activity services "$CHATGPT_PKG" 2>&1); then
             case "$services" in
-                *VoiceModeForegroundService*|*"DUMP TIMEOUT"*|*"Permission Denial"*|*"Error"*|*"Exception"*) ;;
+                *VoiceModeForegroundService*|*AgentVoiceForegroundService*|*"DUMP TIMEOUT"*|*"Permission Denial"*|*"Error"*|*"Exception"*) ;;
                 *"ACTIVITY MANAGER SERVICES"*) rm -f "$VDISPLAY_STATE_FILE" "$VDISPLAY_STOP_FILE" && return 0 ;;
             esac
         fi
@@ -442,12 +442,14 @@ launch_chatgpt_vscreen() {
     fi
     if [ "$vreason" = HANGUP_UNCONFIRMED ]; then stop_vdisplay || return 1; fi
     if ! helper_available; then
+        [ "${1:-}" != dot_call ] || { log_msg "Dot 电话需要 vdisplay.dex"; return 1; }
         log_msg "警告：缺少 vdisplay.dex 或 app_process64，回退到 ChatGPT 原生浮层"
         timeout -k 0.5 5 am force-stop "$SPEECH_ASSIST_PKG" >/dev/null 2>&1 && launch_chatgpt_session
         return $?
     fi
     vmode=$VOICE_XHIGH_MODE
     [ "$vmode" = voice_xhigh ] || vmode=app_xhigh
+    [ "${1:-}" != dot_call ] || vmode=dot_call
     atomic_write "$VDISPLAY_STOP_FILE" "" || return 1
     log_msg "启动虚拟屏（auto, $vmode）"
     CLASSPATH=$VDISPLAY_DEX nohup app_process64 /system/bin VDisplayHelper vscreen "$vmode" \
@@ -475,9 +477,9 @@ launch_chatgpt_vscreen() {
 
 launch_target() {
     stop_xhigh_worker || return 1
-    if [ "$1" != chatgpt_vscreen ]; then stop_vdisplay || return 1; fi
+    case "$1" in chatgpt_vscreen|dot_call) ;; *) stop_vdisplay || return 1 ;; esac
     case "$1" in
-        chatgpt_vscreen) launch_chatgpt_vscreen ;;
+        chatgpt_vscreen|dot_call) launch_chatgpt_vscreen "$1" ;;
         chatgpt_session) launch_chatgpt_session ;;
         gemini_session)
             invoke_voice_session com.google.android.googlequicksearchbox ||
@@ -507,7 +509,7 @@ trigger_handoff() {
 
 do_handoff() {
     log_msg "命中 [$1] -> 停止小布并拉起 $2 (delay=${HANDOFF_DELAY}s)"
-    if [ "$2" = chatgpt_vscreen ] && ! vdisplay_is_running; then
+    if { [ "$2" = chatgpt_vscreen ] || [ "$2" = dot_call ]; } && ! vdisplay_is_running; then
         # 独立 Java helper 持有 WakeLock，在允许点麦前自行确认小布的停止回执。
         if ! launch_target "$2"; then
             log_msg "转发失败 ($2)"
@@ -517,7 +519,7 @@ do_handoff() {
         return 0
     fi
     timeout -k 0.5 5 am force-stop com.heytap.speechassist >/dev/null 2>&1 || return 1
-    [ "$2" = chatgpt_vscreen ] || sleep "$HANDOFF_DELAY"
+    case "$2" in chatgpt_vscreen|dot_call) ;; *) sleep "$HANDOFF_DELAY" ;; esac
     launch_target "$2" || { log_msg "转发失败 ($2)"; return 1; }
     log_msg "转发完成 ($2)"
 }

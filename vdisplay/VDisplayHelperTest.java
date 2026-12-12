@@ -1,3 +1,4 @@
+import java.io.ByteArrayInputStream;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -51,7 +52,9 @@ public class VDisplayHelperTest {
         final List<Integer> tapYs = new ArrayList<>();
         final List<Long> scanTimes = new ArrayList<>();
         final List<VDisplayHelper.ScanMode> scanModes = new ArrayList<>();
+        final List<Long> waitSeqs = new ArrayList<>();
         long time;
+        long seq;
         long stopAt = Long.MAX_VALUE;
         Supplier<VDisplayHelper.UiSnapshot> current;
         Supplier<VDisplayHelper.VoiceService> service = () -> VDisplayHelper.VoiceService.INACTIVE;
@@ -73,7 +76,12 @@ public class VDisplayHelperTest {
         }
         public boolean stopped() { return time >= stopAt; }
         public long now() { return time; }
+        public long eventSeq() { return seq; }
         public void pause(long milliseconds) { time += milliseconds; }
+        public void waitChange(long sinceSeq, long milliseconds) {
+            waitSeqs.add(sinceSeq);
+            pause(milliseconds);
+        }
     }
 
     private static void labels() {
@@ -194,6 +202,20 @@ public class VDisplayHelperTest {
         FakeUi partialPro = new FakeUi(() -> incompletePro);
         equal(VDisplayHelper.EffortResult.UNSAFE, VDisplayHelper.ensureVoiceEffortXhigh(partialPro, 8000));
         equal(List.of(), partialPro.taps);
+
+        // 点击操作引起的 UI 事件如果在 tap 返回前已递增 seq，waitChange 仍应拿到点前 seq，避免错失事件白等 80ms。
+        VDisplayHelper.UiSnapshot tapSeqChoice = slider("lower");
+        tapSeqChoice.sliderXhighNode = new Object();
+        tapSeqChoice.sliderXhighBox = new VDisplayHelper.Box(710, 601, 740, 639);
+        FakeUi effortSeq = new FakeUi(() -> tapSeqChoice);
+        effortSeq.seq = 10;
+        effortSeq.onTap = (x, y) -> {
+            effortSeq.seq++;
+            if (x == tapSeqChoice.sliderXhighBox.cx()) effortSeq.current = () -> slider("xhigh");
+            if (x == CLOSE.cx()) effortSeq.current = () -> effort("xhigh");
+        };
+        equal(VDisplayHelper.EffortResult.XHIGH, VDisplayHelper.ensureVoiceEffortXhigh(effortSeq, 8000));
+        equal(List.of(10L, 11L), effortSeq.waitSeqs);
     }
 
     private static void freshChat() throws Exception {
@@ -299,15 +321,22 @@ public class VDisplayHelperTest {
 
         VDisplayHelper.Box updatedStart = new VDisplayHelper.Box(290, 10, 310, 30);
         FakeUi fresh = new FakeUi(() -> home(false, false));
-        fresh.onTap = (x, y) -> fresh.current = () -> effort("xhigh");
+        fresh.seq = 5;
+        fresh.onTap = (x, y) -> {
+            fresh.seq = 9;
+            fresh.current = () -> effort("xhigh");
+        };
         long[] steps = new long[3];
         equal(true, VDisplayHelper.enterFreshChatVoice(fresh, 4000, starting::incrementAndGet, () -> {
+            // 模拟 180ms 稳定窗与等 Breeno 期间产生新 UI 事件，点麦后的 waitChange 须基于点前新 seq。
+            fresh.seq = 8;
             VDisplayHelper.UiSnapshot updated = home(false, false);
             updated.startBtn = updatedStart;
             fresh.current = () -> updated;
             return true;
         }, steps));
         equal(List.of(updatedStart.cx()), fresh.taps);
+        equal(List.of(8L), fresh.waitSeqs);
         equal(1, starting.get());
         equal(true, steps[1] >= 180 && steps[2] >= steps[1]);
     }
@@ -662,6 +691,19 @@ public class VDisplayHelperTest {
         Windows windows = (Windows) uia.uia;
         Window chat = new Window();
         windows.target = List.of(chat);
+        chat.root = new Node("", true, new Node("dot", true), new Node("打开助手选项", true),
+                new Node("通话", true), new Node("Share", true));
+        equal(true, uia.snapshot(19, VDisplayHelper.ScanMode.DOT, 100, 100, null).canDialDot());
+        equal(false, uia.snapshot(19, VDisplayHelper.ScanMode.HOME, 100, 100, null).canDialDot());
+        chat.root = new Node("", true, new Node("dot", true), new Node("打开助手选项", true),
+                new Node("通话", true), new Node("通话", true));
+        equal(false, uia.snapshot(19, VDisplayHelper.ScanMode.DOT, 100, 100, null).canDialDot());
+        chat.root = new Node("", true, new Node("结束", true), new Node("最小化通话", true));
+        VDisplayHelper.UiSnapshot call = uia.snapshot(19, VDisplayHelper.ScanMode.DOT, 100, 100, null);
+        equal(true, call.dotEnd != null && call.dotMinimize && !call.canDialDot() && call.canHangupDot());
+        chat.root = new Node("", true, new Node("结束", true), new Node("结束", true), new Node("最小化通话", true));
+        VDisplayHelper.UiSnapshot dupEnd = uia.snapshot(19, VDisplayHelper.ScanMode.DOT, 100, 100, null);
+        equal(true, dupEnd.duplicateEnd && !dupEnd.canHangupDot());
 
         for (int[] offset : new int[][]{{-20, 0}, {100, 0}, {0, -20}, {0, 100}}) {
             Node history = new Node("", true, new Node("Share", true));
@@ -844,6 +886,8 @@ public class VDisplayHelperTest {
         equal("HANGUP_UNCONFIRMED", VDisplayHelper.hangupReason("STOP_REQUESTED", confirmed));
         equal("HANGUP_UNCONFIRMED", VDisplayHelper.exitReason("HANGUP_UNCONFIRMED", true, false));
         equal("HANDOFF_TO_MAIN_DISPLAY", VDisplayHelper.exitReason("HANDOFF_TO_MAIN_DISPLAY", true, false));
+        equal("DOT_SESSION_REPLACED", VDisplayHelper.exitReason("DOT_SESSION_REPLACED", true, false));
+        equal("STOP_REQUESTED", VDisplayHelper.exitReason("DOT_VOICE_HANGUP", true, false));
     }
 
     private static void daemonHelpers() throws Exception {
@@ -862,6 +906,107 @@ public class VDisplayHelperTest {
         equal(320, fallbackSpec[2]);
 
         // 配置解析（引号、旧字段迁移、非法值兜底）
+        equal("dot_call", VDisplayHelper.RouteConfig.parse("POWER_LOCKED_TARGET=dot_call\n").powerLocked);
+        String services = "ACTIVITY MANAGER SERVICES";
+        equal(true, VDisplayHelper.noChatGptVoiceServices(services));
+        for (String error : List.of("DUMP TIMEOUT", "Permission Denial", "com.openai.voice.webrtc.VoiceModeForegroundService",
+                "com.openai.feature.codex.voice.AgentVoiceForegroundService"))
+            equal(false, VDisplayHelper.noChatGptVoiceServices(services + "\n" + error));
+        equal(false, VDisplayHelper.noChatGptVoiceServices(""));
+        equal(Boolean.TRUE, VDisplayHelper.allChatGptVoiceServicesIdle(List.of("com.other/.Service"), 50));
+        equal(Boolean.FALSE, VDisplayHelper.allChatGptVoiceServicesIdle(
+                List.of("ComponentInfo{com.openai.chatgpt/com.openai.voice.webrtc.VoiceModeForegroundService}"), 50));
+        equal(Boolean.FALSE, VDisplayHelper.allChatGptVoiceServicesIdle(
+                List.of("ComponentInfo{com.openai.chatgpt/com.openai.feature.codex.voice.AgentVoiceForegroundService}"), 50));
+        equal(true, VDisplayHelper.allChatGptVoiceServicesIdle(List.of(), 0) == null);
+        equal(true, VDisplayHelper.allChatGptVoiceServicesIdle(List.of(), 50) == null);
+        equal(true, VDisplayHelper.allChatGptVoiceServicesIdle(List.of("com.other/.Service"), 2000) == null);
+        equal(true, VDisplayHelper.dotMicRunning("Uid mode: RECORD_AUDIO: foreground\nRECORD_AUDIO: allow; time=+3s ago (running)\n"));
+        equal(false, VDisplayHelper.dotMicRunning("RECORD_AUDIO: allow; duration=+1s\nCAMERA: allow (running)"));
+        equal(false, VDisplayHelper.dotMicRunning("No operations."));
+        ByteArrayInputStream noisyReady = new ByteArrayInputStream("warn\nRtail".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        equal(true, VDisplayHelper.consumeListenerReady(noisyReady, false));
+        equal(0, noisyReady.available());
+        ByteArrayInputStream noReady = new ByteArrayInputStream("noise".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        equal(false, VDisplayHelper.consumeListenerReady(noReady, false));
+        equal(0, noReady.available());
+        equal(true, VDisplayHelper.consumeListenerReady(new ByteArrayInputStream("extra".getBytes(java.nio.charset.StandardCharsets.UTF_8)), true));
+        equal(false, VDisplayHelper.consumeListenerReady(null, false));
+        Path kwsDir = Files.createTempDirectory("b2c-kws-");
+        Path kwsDex = kwsDir.resolve("classes.dex");
+        kwsDir.toFile().deleteOnExit();
+        kwsDex.toFile().deleteOnExit();
+        equal(false, VDisplayHelper.isSafeDotKwsPayload(kwsDir.toFile(), kwsDex.toFile()));
+        Files.write(kwsDex, new byte[0]);
+        equal(false, VDisplayHelper.isSafeDotKwsPayload(kwsDir.toFile(), kwsDex.toFile()));
+        Files.writeString(kwsDex, "dex");
+        equal(true, VDisplayHelper.isSafeDotKwsPayload(kwsDir.toFile(), kwsDex.toFile()));
+
+        // stopDotListener: 先关 stdin 触发优雅退出；若忽略 EOF 则回退强制终止并关流、保留中断状态。
+        AtomicInteger outClosed = new AtomicInteger();
+        AtomicInteger inClosed = new AtomicInteger();
+        AtomicInteger errClosed = new AtomicInteger();
+        AtomicInteger forced = new AtomicInteger();
+        Process graceful = new Process() {
+            volatile boolean alive = true;
+            @Override public java.io.OutputStream getOutputStream() {
+                return new java.io.OutputStream() {
+                    @Override public void write(int b) {}
+                    @Override public void close() { outClosed.incrementAndGet(); alive = false; }
+                };
+            }
+            @Override public java.io.InputStream getInputStream() {
+                return new java.io.ByteArrayInputStream(new byte[0]) {
+                    @Override public void close() { inClosed.incrementAndGet(); }
+                };
+            }
+            @Override public java.io.InputStream getErrorStream() {
+                return new java.io.ByteArrayInputStream(new byte[0]) {
+                    @Override public void close() { errClosed.incrementAndGet(); }
+                };
+            }
+            @Override public boolean isAlive() { return alive; }
+            @Override public int waitFor() { alive = false; return 0; }
+            @Override public boolean waitFor(long timeout, java.util.concurrent.TimeUnit unit) { return !alive; }
+            @Override public int exitValue() { return 0; }
+            @Override public void destroy() { alive = false; }
+            @Override public Process destroyForcibly() { forced.incrementAndGet(); alive = false; return this; }
+        };
+        VDisplayHelper.stopDotListener(graceful);
+        equal(1, outClosed.get());
+        equal(1, inClosed.get());
+        equal(1, errClosed.get());
+        equal(0, forced.get());
+
+        AtomicInteger stubbornForced = new AtomicInteger();
+        Process stubborn = new Process() {
+            volatile boolean alive = true;
+            @Override public java.io.OutputStream getOutputStream() { return new java.io.ByteArrayOutputStream(); }
+            @Override public java.io.InputStream getInputStream() { return new java.io.ByteArrayInputStream(new byte[0]); }
+            @Override public java.io.InputStream getErrorStream() { return new java.io.ByteArrayInputStream(new byte[0]); }
+            @Override public boolean isAlive() { return alive; }
+            @Override public int waitFor() { alive = false; return 137; }
+            @Override public boolean waitFor(long timeout, java.util.concurrent.TimeUnit unit) { return !alive; }
+            @Override public int exitValue() { return 137; }
+            @Override public void destroy() { alive = false; }
+            @Override public Process destroyForcibly() { stubbornForced.incrementAndGet(); alive = false; return this; }
+        };
+        Thread.currentThread().interrupt();
+        VDisplayHelper.stopDotListener(stubborn);
+        equal(1, stubbornForced.get());
+        equal(true, Thread.interrupted());
+
+        VDisplayHelper.UiSnapshot dot = new VDisplayHelper.UiSnapshot();
+        dot.windowId = 3;
+        dot.dotDial = new Object();
+        equal(false, dot.canDialDot());
+        dot.dotTab = dot.dotOptions = true;
+        equal(true, dot.canDialDot());
+        dot.duplicateDial = true;
+        equal(false, dot.canDialDot());
+        dot.duplicateDial = false;
+        dot.complete = false;
+        equal(false, dot.canDialDot());
         VDisplayHelper.RouteConfig cfg = VDisplayHelper.RouteConfig.parse(
                 "VOICE_UNLOCKED_TARGET=\"chatgpt_vscreen\"\n"
                         + "VOICE_LOCKED_TARGET='chatgpt_vscreen'\n"

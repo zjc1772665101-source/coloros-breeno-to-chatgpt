@@ -16,6 +16,7 @@ LOG_FILE=$work_dir/log
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 assert_equal() { [ "$1" = "$2" ] || fail "expected [$2], got [$1]"; }
 reject() { if "$@"; then fail "unexpected success: $*"; fi; }
+assert_equal "$(normalize_target dot_call off)" dot_call
 
 cat > "$CONF_FILE" <<EOF
 IGNORED=\$(touch "$work_dir/injected")
@@ -44,6 +45,14 @@ configure set-voice chatgpt_voice >/dev/null
 assert_equal "$VOICE_UNLOCKED_TARGET/$VOICE_LOCKED_TARGET" chatgpt_voice/chatgpt_session
 configure set-mode chatgpt_vscreen 0.20 >/dev/null
 assert_equal "$VOICE_UNLOCKED_TARGET/$VOICE_LOCKED_TARGET/$HANDOFF_DELAY" chatgpt_vscreen/chatgpt_vscreen/0.20
+for entry in voice power; do
+    for scene in unlocked locked; do
+        configure set-route "$entry" "$scene" dot_call >/dev/null
+    done
+done
+load_conf
+assert_equal "$VOICE_UNLOCKED_TARGET/$VOICE_LOCKED_TARGET/$POWER_UNLOCKED_TARGET/$POWER_LOCKED_TARGET" \
+    dot_call/dot_call/dot_call/dot_call
 
 printf 'LAUNCH_MODE="gemini"\nINTERCEPT_POWER_LONG_PRESS=0\n' > "$CONF_FILE"
 load_conf
@@ -259,8 +268,16 @@ assert_equal "$(show_status | awk '/^VDISPLAY=/ {print}')" 'VDISPLAY=ACTIVE pid=
 write_state ENDED 19 9
 assert_equal "$(show_status | awk '/^VDISPLAY=/ {print}')" VDISPLAY=IDLE
 fallback=0
+reject launch_chatgpt_vscreen dot_call
+assert_equal "$fallback" 0
 launch_chatgpt_vscreen
 assert_equal "$fallback" 1
+write_state ACTIVE 19 3 DOT_LISTENING
+stopped=0
+launch_chatgpt_vscreen dot_call
+assert_equal "$stopped" 1
+assert_equal "$(show_status | awk '/^VDISPLAY_REASON=/ {print}')" VDISPLAY_REASON=DOT_LISTENING
+write_state ENDED 19 9
 )
 echo "PASS: virtual display state, startup grace, repeat-to-stop, fallback"
 

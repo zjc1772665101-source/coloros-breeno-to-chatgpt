@@ -85,6 +85,7 @@ public class VDisplayHelper {
     private static final int VOICE_SESSION_FLAGS = 4;
 
     private static final String VOICE_SERVICE = "com.openai.voice.webrtc.VoiceModeForegroundService";
+    private static final String DOT_SERVICE = "com.openai.feature.codex.voice.AgentVoiceForegroundService";
     private static final BooleanSupplier NEVER_STOP = () -> false;
 
     private static volatile boolean sStopRequested = false;
@@ -131,6 +132,18 @@ public class VDisplayHelper {
     }
 
     static final class UiSnapshot {
+        Object dotDial, dotEnd;
+        Box dotDialBox, dotEndBox;
+        boolean dotTab, dotOptions, dotMinimize, duplicateDial, duplicateEnd;
+
+        boolean canDialDot() {
+            return complete && windowId >= 0 && dotTab && dotOptions && dotDial != null
+                    && !duplicateDial && !dotMinimize && dotEnd == null;
+        }
+
+        boolean canHangupDot() {
+            return complete && windowId >= 0 && dotMinimize && dotEnd != null && !duplicateEnd;
+        }
         boolean complete = true;
         int windowId = -1;
         long windowEpoch;
@@ -190,7 +203,7 @@ public class VDisplayHelper {
         }
     }
 
-    enum ScanMode { FULL, HOME, VOICE }
+    enum ScanMode { FULL, HOME, VOICE, DOT }
 
     static final class UiaReflection {
         final Method windows, displayWindows, root, active, type, layer, windowId, nodeWindowId;
@@ -317,7 +330,9 @@ public class VDisplayHelper {
                 } catch (Exception e) {
                     session.close();
                     if (attempt >= 3) throw e;
-                    Thread.sleep(150);
+                    for (int waited = 0; waited < 150 && !stopped.getAsBoolean(); waited += 30) {
+                        Thread.sleep(30);
+                    }
                 }
             }
         }
@@ -645,8 +660,28 @@ public class VDisplayHelper {
             }
 
             String desc = normalizedLabel(reflection.desc.invoke(node));
-            String text = normalizedLabel(reflection.text.invoke(node));
-            Marker fromDesc = descMarker(desc);
+            String text = mode == ScanMode.DOT ? "" : normalizedLabel(reflection.text.invoke(node));
+            if (mode == ScanMode.DOT && ("dot".equalsIgnoreCase(desc) || "打开助手选项".equals(desc) || "通话".equals(desc)
+                    || "结束".equals(desc) || "最小化通话".equals(desc)) && chatGptRoot(node)
+                    && Boolean.TRUE.equals(reflection.visible.invoke(node))
+                    && Boolean.TRUE.equals(reflection.enabled.invoke(node))) {
+                readBounds(node);
+                Box b = boundsBox();
+                if (b.valid() && b.intersectsScreen(screenW, screenH)) {
+                    if ("通话".equals(desc)) {
+                        snap.duplicateDial |= snap.dotDial != null;
+                        snap.dotDial = node;
+                        snap.dotDialBox = b;
+                    } else if ("结束".equals(desc)) {
+                        snap.duplicateEnd |= snap.dotEnd != null && snap.dotEnd != node;
+                        snap.dotEnd = node;
+                        snap.dotEndBox = b;
+                    } else if ("最小化通话".equals(desc)) snap.dotMinimize = true;
+                    else if ("打开助手选项".equals(desc)) snap.dotOptions = true;
+                    else snap.dotTab = true;
+                }
+            }
+            Marker fromDesc = mode == ScanMode.DOT ? Marker.NONE : descMarker(desc);
             Marker fromText = textMarker(text);
             if ((fromDesc != Marker.NONE || fromText != Marker.NONE) && chatGptRoot(node)
                     && (Boolean) reflection.visible.invoke(node)) {
@@ -1110,7 +1145,9 @@ public class VDisplayHelper {
         }
         if (!repaired) return false;
         for (int attempt = 0; attempt < 8 && !ops.shouldStop(); attempt++) {
-            ops.sleepQuietly(150);
+            // Earlier first retries, preserving the original 1.2 s recovery window.
+            ops.sleepQuietly(attempt == 0 ? 40 : attempt == 1 ? 80 : 180);
+            if (ops.shouldStop()) return false;
             if (ops.showSession()) return true;
         }
         return false;
@@ -1546,8 +1583,12 @@ public class VDisplayHelper {
     }
 
     static boolean voiceServiceComponent(String value) {
-        return (CHATGPT_PKG + "/" + VOICE_SERVICE).equals(value)
-                || ("ComponentInfo{" + CHATGPT_PKG + "/" + VOICE_SERVICE + "}").equals(value);
+        return serviceComponent(value, VOICE_SERVICE);
+    }
+
+    private static boolean serviceComponent(String value, String service) {
+        return (CHATGPT_PKG + "/" + service).equals(value)
+                || ("ComponentInfo{" + CHATGPT_PKG + "/" + service + "}").equals(value);
     }
 
     private static VoiceService voiceService(BooleanSupplier stopped) {
@@ -1573,6 +1614,11 @@ public class VDisplayHelper {
 
     private static VoiceService voiceService(BooleanSupplier stopped, long deadline, boolean verifyInactive,
                                              Consumer<VoiceRun> activeRun) {
+        return voiceService(stopped, deadline, verifyInactive, activeRun, VOICE_SERVICE);
+    }
+
+    private static VoiceService voiceService(BooleanSupplier stopped, long deadline, boolean verifyInactive,
+                                             Consumer<VoiceRun> activeRun, String service) {
         if (stopped.getAsBoolean() || remainingMillis(deadline) == 0) return VoiceService.UNKNOWN;
         try {
             Object am = getIActivityManager();
@@ -1584,7 +1630,7 @@ public class VDisplayHelper {
                     for (Object item : items) {
                         if (item == null) continue;
                         Object cn = RunningServiceFields.COMPONENT.get(item);
-                        if (!voiceServiceComponent(String.valueOf(cn)) || RunningServiceFields.UID.getInt(item) / 100000 != 0) continue;
+                        if (!serviceComponent(String.valueOf(cn), service) || RunningServiceFields.UID.getInt(item) / 100000 != 0) continue;
                         matching = true;
                         int pid = RunningServiceFields.PID.getInt(item);
                         if (pid > 0 && RunningServiceFields.FOREGROUND.getBoolean(item)
@@ -1605,7 +1651,7 @@ public class VDisplayHelper {
         CommandResult result = execOut(stopped, deadline, "dumpsys", "-t", "1", "activity", "services", CHATGPT_PKG);
         if (!result.ok() || result.output.contains("DUMP TIMEOUT") || result.output.contains("Permission Denial")
                 || !result.output.contains("ACTIVITY MANAGER SERVICES")) return VoiceService.UNKNOWN;
-        return result.output.contains(VOICE_SERVICE) ? VoiceService.UNKNOWN : VoiceService.INACTIVE;
+        return result.output.contains(service) ? VoiceService.UNKNOWN : VoiceService.INACTIVE;
     }
 
     private static boolean isMainScreenUnlocked(BooleanSupplier stopped) {
@@ -1725,8 +1771,14 @@ public class VDisplayHelper {
         public UiSnapshot snapshot() { return snapshot(ScanMode.FULL); }
         public UiSnapshot snapshot(ScanMode mode) {
             UiSnapshot snap = uia.snapshot(display, mode, screenW, screenH, this::stopped, freshDiag);
-            boolean missing = mode == ScanMode.HOME ? snap.startBtn == null && snap.newChatBtn == null && !snap.inVoice()
-                    : snap.effortBtn == null && !snap.hasEffortControls() && !snap.showsPro();
+            boolean missing;
+            if (mode == ScanMode.DOT) {
+                missing = !snap.canDialDot() && !snap.canHangupDot();
+            } else if (mode == ScanMode.HOME) {
+                missing = snap.startBtn == null && snap.newChatBtn == null && !snap.inVoice();
+            } else {
+                missing = snap.effortBtn == null && !snap.hasEffortControls() && !snap.showsPro();
+            }
             if (snap.windowId >= 0 && missing && !stopped()) {
                 if (nextExpandedScan == 0) nextExpandedScan = now() + 1500;
                 if (now() >= nextExpandedScan) {
@@ -1850,6 +1902,7 @@ public class VDisplayHelper {
         UiSnapshot snap = initialSnap == null ? ui.snapshot() : initialSnap;
         boolean openedPanel = false, selected = false, closedPanel = false;
         while (!ui.stopped() && ui.now() < deadline) {
+            long seqBefore = snap.contentSequence > 0 ? snap.contentSequence : ui.eventSeq();
             if (snap.showsPro()) {
                 if (snap.hasEffortConfigPanel()) closeEffortConfig(ui, snap);
                 else if (snap.sliderBar != null) closeSlider(ui, snap);
@@ -1864,6 +1917,7 @@ public class VDisplayHelper {
                 if (initialSnap != null && snap.windowId != initialSnap.windowId) break;
                 if (snap.hasEffortConfigPanel() || snap.sliderBar != null) {
                     if (closedPanel) break;
+                    seqBefore = ui.eventSeq();
                     if (!selected && knownLegacyXhighChoice(snap)) {
                         selected = true;
                         ui.tapChoice(snap.sliderXhighNode, snap.sliderXhighBox);
@@ -1875,11 +1929,12 @@ public class VDisplayHelper {
                 } else if (snap.effortBtn != null) {
                     if (openedPanel || closedPanel || !snap.legacyEffort || !"lower".equals(snap.effortLevel)) break;
                     openedPanel = true;
+                    seqBefore = ui.eventSeq();
                     ui.tapNode(snap.effortNode, snap.effortBtn);
                     ui.pause(160);
                 }
             }
-            ui.pause(80);
+            ui.waitChange(seqBefore, 80);
             if (ui.stopped() || ui.now() >= deadline) break;
             snap = ui.snapshot();
         }
@@ -2103,6 +2158,7 @@ public class VDisplayHelper {
                     log("FRESH_VOICE_BASELINE=" + serviceBeforeTap);
                     break;
                 }
+                long tapSeq = ui.eventSeq();
                 long tapStarted = ui.now();
                 TapResult tapResult = ui.startVoice(snap.startNode, snap.startBtn);
                 if (tapResult == TapResult.NOT_SUBMITTED) continue;
@@ -2114,10 +2170,10 @@ public class VDisplayHelper {
                     diag.tapDone = ui.now() - diag.t0;
                     diag.tapDispatched = tapResult == TapResult.SUBMITTED;
                 }
-                ui.pause(60);
+                ui.waitChange(tapSeq, 60);
                 continue;
             }
-            if (tapAttempted && voiceSince >= 0) ui.pause(120);
+            if (tapAttempted && voiceSince >= 0) ui.waitChange(seqBefore, 120);
             else if (scanTime > 120) ui.pause(40);
             else ui.waitChange(seqBefore, 35);
         }
@@ -2135,10 +2191,21 @@ public class VDisplayHelper {
     }
 
     private static int runMainDisplayFlow(boolean appMode) {
-        return runMainDisplayFlow(appMode, () -> sStopRequested, true);
+        return runMainDisplayFlow(appMode, () -> sStopRequested, true, 0);
     }
 
-    private static int runMainDisplayFlow(boolean appMode, BooleanSupplier externalStop, boolean installHook) {
+    private static boolean awaitHandoff(long deadline, BooleanSupplier stopped) {
+        if (deadline <= 0) return !stopped.getAsBoolean();
+        while (!stopped.getAsBoolean()) {
+            long left = remainingMillis(deadline);
+            if (left == 0) return true;
+            try { Thread.sleep(Math.min(left, 40)); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+        }
+        return false;
+    }
+
+    private static int runMainDisplayFlow(boolean appMode, BooleanSupplier externalStop, boolean installHook, long micReadyAt) {
         AtomicBoolean finishing = new AtomicBoolean();
         BooleanSupplier stopped = () -> sStopRequested || finishing.get() || externalStop.getAsBoolean();
         AtomicBoolean cleaned = new AtomicBoolean();
@@ -2161,6 +2228,7 @@ public class VDisplayHelper {
         try {
             if (!isMainScreenUnlocked(stopped)) {
                 log("MAIN_LOCKED_FALLBACK_VOICE");
+                if (!awaitHandoff(micReadyAt, stopped)) return 1;
                 return startChatGpt(0, VOICE_URL, stopped) ? 0 : 1;
             }
             uiaTask = new FutureTask<>(() -> {
@@ -2177,12 +2245,14 @@ public class VDisplayHelper {
             uiaThread = new Thread(uiaTask, "b2c-main-uia-connect");
             uiaThread.setDaemon(true);
             uiaThread.start();
+            if (!appMode && !awaitHandoff(micReadyAt, stopped)) return 1;
             if (!startChatGpt(0, appMode ? NEW_CHAT_URL : VOICE_URL, stopped)) return 1;
             UiaSession automation = uiaTask.get();
             AndroidVoiceUi ui = new AndroidVoiceUi(automation, 0, 0, 0, stopped, Long.MAX_VALUE);
             UiSnapshot[] lastVoice = new UiSnapshot[1];
             FreshDiag diag = new FreshDiag(nowMillis());
-            boolean fresh = !appMode || enterFreshChatVoice(ui, 8000, () -> {}, null, null, diag, lastVoice);
+            boolean fresh = !appMode || enterFreshChatVoice(ui, 8000, () -> {},
+                    () -> awaitHandoff(micReadyAt, stopped) && isMainScreenUnlocked(stopped), null, diag, lastVoice);
             VoiceRun ownedRun = ui.observedVoiceRun;
             EffortResult effort = fresh ? ensureVoiceEffortXhigh(ui, appMode ? 8000 : 10000, lastVoice[0])
                     : diag.sawPro ? EffortResult.UNSAFE : EffortResult.NOT_CONFIRMED;
@@ -2220,7 +2290,8 @@ public class VDisplayHelper {
     }
 
     static String exitReason(String reason, boolean stopped, boolean signal) {
-        if ("HANDOFF_TO_MAIN_DISPLAY".equals(reason) || "HANGUP_UNCONFIRMED".equals(reason)) return reason;
+        if ("HANDOFF_TO_MAIN_DISPLAY".equals(reason) || "DOT_SESSION_REPLACED".equals(reason)
+                || "HANGUP_UNCONFIRMED".equals(reason)) return reason;
         if (stopped && !signal) return "STOP_REQUESTED";
         return reason;
     }
@@ -2247,12 +2318,14 @@ public class VDisplayHelper {
         long boostGen;
         UiaSession uia;
         int display = -1;
+        int width, height;
         volatile String state = "STARTING";
         int ownedWindow = -1;
         int launchedTask = -1;
         VoiceRun ownedVoiceRun;
+        String serviceName = VOICE_SERVICE;
         boolean voiceAttempted;
-        boolean resourcesReleased;
+        volatile boolean resourcesReleased;
         volatile boolean launchSucceeded;
         volatile boolean monitorStopMarker;
         volatile long firstFrameNanos;
@@ -2323,11 +2396,13 @@ public class VDisplayHelper {
         synchronized void open(int w, int h, int dpi, FreshDiag diag) throws Exception {
             if (stopped()) return;
             reason = "INITIALIZING";
+            width = w;
+            height = h;
             if (power == null) power = getIPowerManager();
             if (wakeLock == null) wakeLock = acquirePartialWakeLock(power);
             if (boostGen <= 0) boostGen = PerfController.engage(power, PERF_BOOST_MAX_MS);
             dm = getIDisplayManager();
-            callback = createCallback();
+            Object cb = createCallback();
             reader = createImageReader(w, h);
             Class<?> ht = Class.forName("android.os.HandlerThread");
             imageThread = ht.getConstructor(String.class).newInstance("b2c-image-drain");
@@ -2337,8 +2412,19 @@ public class VDisplayHelper {
             Object drainHandler = handler.getConstructor(Class.forName("android.os.Looper"))
                     .newInstance(ht.getMethod("getLooper").invoke(imageThread));
             drainImages(reader, drainHandler, this, diag);
-            display = createVirtualDisplay(dm, callback, getSurface(reader), w, h, dpi);
-            if (display <= 0) throw new IllegalStateException("CREATE_FAILED display=" + display);
+            int createdDisplay;
+            try {
+                createdDisplay = createVirtualDisplay(dm, cb, getSurface(reader), w, h, dpi);
+            } catch (Exception e) {
+                releaseVirtualDisplay(dm, cb);
+                throw e;
+            }
+            if (createdDisplay <= 0) {
+                releaseVirtualDisplay(dm, cb);
+                throw new IllegalStateException("CREATE_FAILED display=" + createdDisplay);
+            }
+            callback = cb;
+            display = createdDisplay;
             wakeVirtualDisplay(power, display);
         }
 
@@ -2374,7 +2460,22 @@ public class VDisplayHelper {
             return true;
         }
 
-        private boolean releaseStartupResources() {
+        synchronized boolean activateDot() throws IOException {
+            if (stopped() || cleanupStarted.get() || ownedWindow < 0) return false;
+            reason = "DOT_CALL_STARTED";
+            publish("ACTIVE");
+            releaseStartupResources();
+            return true;
+        }
+
+        synchronized boolean publishDotStatus(String nextReason) throws IOException {
+            if (stopped() || cleanupStarted.get()) return false;
+            reason = nextReason;
+            publish("ACTIVE");
+            return true;
+        }
+
+        private synchronized boolean releaseStartupResources() {
             if (uia != null && uia.close()) uia = null;
             if (PerfController.release(boostGen)) boostGen = 0;
             if (releasePartialWakeLock(power, wakeLock)) wakeLock = null;
@@ -2399,21 +2500,30 @@ public class VDisplayHelper {
                     () -> {
                         observed[0] = null;
                         VoiceService service = voiceService(expired, Math.min(deadline, nowMillis() + 850), true,
-                                run -> observed[0] = run);
+                                run -> observed[0] = run, serviceName);
                         return service == VoiceService.INACTIVE && nowMillis() < noEarlierThan ? VoiceService.UNKNOWN : service;
                     },
                     () -> {
                         try {
                             if (ownedWindow < 0 || expired.getAsBoolean()) return false;
+                            boolean dot = DOT_SERVICE.equals(serviceName);
+                            if (dot && (launchedTask < 0 || (ownedVoiceRun != null && observed[0] == null))) return false;
                             if (ownedVoiceRun != null && observed[0] != null && !ownedVoiceRun.sameRun(observed[0])) return false;
-                            if (launchedTask > 0) {
+                            if (launchedTask > 0 || dot) {
                                 try {
                                     List<Integer> curTasks = taskIds(display, true);
+                                    if (dot && !curTasks.equals(List.of(launchedTask))) return false;
                                     if (!curTasks.isEmpty() && !curTasks.contains(launchedTask)) return false;
-                                } catch (Exception ignored) {}
+                                } catch (Exception ignored) { if (dot) return false; }
                             }
                             if (uia == null) uia = UiaSession.connect(expired);
                             if (expired.getAsBoolean()) return false;
+                            if (DOT_SERVICE.equals(serviceName)) {
+                                AndroidVoiceUi ui = new AndroidVoiceUi(uia, display, width, height, expired, deadline);
+                                UiSnapshot live = uia.freshSnapshot(display, ScanMode.DOT, width, height, expired, null);
+                                boolean windowMatch = ownedVoiceRun == null || live.windowId == ownedWindow;
+                                return live.canHangupDot() && windowMatch && ui.tapNode(live.dotEnd, live.dotEndBox);
+                            }
                             return uia.tapLiveEnd(display, ownedWindow, deadline);
                         } catch (Exception e) {
                             log("HANGUP_TAP_FAILED: " + e);
@@ -2565,7 +2675,7 @@ public class VDisplayHelper {
             if (!appMode) {
                 // /voice itself can start the microphone. The handoff has to precede launching it.
                 if (stopBreenoAsync) {
-                    if (breenoDelayMs > 0) Thread.sleep(breenoDelayMs);
+                    if (!awaitHandoff(t0 + breenoDelayMs, session::stopped)) return 0;
                     if (!forceStopPackageFast(SPEECH_ASSIST_PKG, session::stopped)) {
                         session.reason = "FRESH_BREENO_STOP_FAILED";
                         return 1;
@@ -2577,17 +2687,19 @@ public class VDisplayHelper {
                 }
                 session.voiceAttempted = true;
             }
-            if (!startChatGpt(display, appMode ? NEW_CHAT_URL : VOICE_URL, session::stopped)) {
+            boolean dot = "dot_call".equals(mode);
+            if (dot) session.serviceName = DOT_SERVICE;
+            if (!startChatGpt(display, dot ? "https://chatgpt.com/dots" : appMode ? NEW_CHAT_URL : VOICE_URL, session::stopped)) {
                 session.reason = "START_FAILED";
                 return 1;
             }
             long tStart = nowMillis() - t0;
             if (appMode && stopBreenoAsync) {
                 // 主路径先零阻塞启动 ChatGPT，紧接着并行杀小布，彻底隐藏 500ms FloatSpeechActivity 超时！
-                breenoLatch = spawnAsyncStopBreeno(breenoDelayMs,
+                breenoLatch = spawnAsyncStopBreeno(remainingMillis(t0 + breenoDelayMs),
                         () -> session.stopped() || session.abandonUia.get(), breenoOk, diag);
             }
-            session.launchedTask = freshTaskId(previousTasks, taskIds(display, true));
+            session.launchedTask = awaitFreshTaskId(previousTasks, display, session::stopped, 250);
             if (session.launchedTask < 0) {
                 session.reason = "DISPLAY_TASK_UNCONFIRMED";
                 return 1;
@@ -2621,6 +2733,7 @@ public class VDisplayHelper {
                     diag.breenoWait = Math.max(0, diag.breenoWait) + (System.nanoTime() - waitStart);
                 }
             };
+            if (dot) return runDot(session, ui, awaitBreenoBeforeMic, testOnly, previousTasks, diag, diagSink);
             if (appMode) {
                 if (!session.stopped() && session.firstFrameNanos == 0) session.firstFrame.await(280, TimeUnit.MILLISECONDS);
                 boolean fresh = enterFreshChatVoice(ui, 9000, () -> {
@@ -2640,6 +2753,7 @@ public class VDisplayHelper {
             } else {
                 long voiceDeadline = nowMillis() + 9000;
                 while (!session.stopped() && nowMillis() < voiceDeadline) {
+                    long seq = ui.eventSeq();
                     UiSnapshot voice = ui.snapshot(ScanMode.FULL);
                     if (voice.complete && voice.inVoice() && voice.startBtn == null && !voice.inExistingChat) {
                         lastVoice[0] = voice;
@@ -2650,7 +2764,7 @@ public class VDisplayHelper {
                         session.reason = "EFFORT_PRO_UNCONFIRMED";
                         return !session.stopped() && !testOnly ? session.keepUnconfirmed(session.reason, diag, diagSink, freshSteps) : 1;
                     }
-                    ui.pause(80);
+                    ui.waitChange(seq, 80);
                 }
                 if (lastVoice[0] == null) return session.stopped() || testOnly ? 1
                         : session.keepUnconfirmed("VOICE_NOT_STARTED", diag, diagSink, freshSteps);
@@ -2723,8 +2837,9 @@ public class VDisplayHelper {
                     emitFreshDiag(diag, diagSink, session.reason, freshSteps);
                 } finally {
                     boolean explicit = session.stopRequested.get() || sStopRequested;
-                    session.cleanup(!"HANDOFF_TO_MAIN_DISPLAY".equals(session.reason)
-                            && (explicit || testOnly || "EFFORT_PRO_UNCONFIRMED".equals(session.reason)));
+                    session.cleanup(!"HANDOFF_TO_MAIN_DISPLAY".equals(session.reason) && !"DOT_SESSION_REPLACED".equals(session.reason)
+                            && (explicit || testOnly || DOT_SERVICE.equals(session.serviceName)
+                                || "EFFORT_PRO_UNCONFIRMED".equals(session.reason)));
                 }
             } finally {
                 session.finished.countDown();
@@ -2853,20 +2968,347 @@ public class VDisplayHelper {
         return sb.toString();
     }
 
-    private static int keepVscreenAlive(VscreenSession session) throws InterruptedException {
+    private static int awaitFreshTaskId(List<Integer> previousTasks, int display, BooleanSupplier stopped, long maxWaitMs)
+            throws Exception {
+        long deadline = nowMillis() + Math.max(0, maxWaitMs);
+        while (true) {
+            int id = freshTaskId(previousTasks, taskIds(display, true));
+            if (id >= 0 || stopped.getAsBoolean() || remainingMillis(deadline) == 0) return id;
+            Thread.sleep(Math.min(25, remainingMillis(deadline)));
+        }
+    }
+
+    private static int runDot(VscreenSession session, AndroidVoiceUi ui, BooleanSupplier ready, boolean testOnly,
+                              List<Integer> previousTasks, FreshDiag diag, Consumer<String> diagSink)
+            throws Exception {
+        session.reason = "DOT_BUTTON_UNCONFIRMED";
+        long deadline = nowMillis() + 10000;
+        while (!session.stopped() && nowMillis() < deadline) {
+            long seq = ui.eventSeq();
+            UiSnapshot snap = ui.snapshot(ScanMode.DOT);
+            if (session.voiceAttempted && snap.dotEnd != null && snap.dotMinimize && diag.firstVoice < 0)
+                diag.firstVoice = nowMillis() - diag.t0;
+            if (!session.voiceAttempted && snap.canDialDot()) {
+                // The deep-link activity can finish and leave a different, newly created task.
+                int current = awaitFreshTaskId(previousTasks, session.display, session::stopped, 400);
+                if (current < 0) { session.reason = "DOT_TASK_UNCONFIRMED"; return 1; }
+                session.launchedTask = current;
+                if (!ready.getAsBoolean()) { session.reason = "DOT_HANDOFF_FAILED"; return 1; }
+                if (!idleForDot(session::stopped)) {
+                    session.reason = "DOT_BASELINE_UNCONFIRMED";
+                    return 1;
+                }
+                UiSnapshot live = ui.uia.freshSnapshot(ui.display, ScanMode.DOT, ui.screenW, ui.screenH, ui::stopped, diag);
+                if (!live.canDialDot() || !live.sameWindow(snap)) { ui.waitChange(seq, 80); continue; }
+                if (!ready.getAsBoolean()) { session.reason = "DOT_HANDOFF_FAILED"; return 1; }
+                long tapSeq = ui.eventSeq();
+                TapResult tap = ui.startVoice(live.dotDial, live.dotDialBox);
+                if (tap == TapResult.NOT_SUBMITTED) { ui.waitChange(tapSeq, 80); continue; }
+                diag.tapAttempted = true;
+                diag.tapDispatched = tap == TapResult.SUBMITTED;
+                diag.tapDone = nowMillis() - diag.t0;
+                session.voiceAttempted = true;
+                session.ownedWindow = live.windowId;
+                session.reason = "DOT_CALL_UNCONFIRMED";
+                deadline = nowMillis() + 12000;
+                ui.waitChange(tapSeq, 100);
+                continue;
+            } else if (session.voiceAttempted && snap.canHangupDot()) {
+                session.ownedWindow = snap.windowId;
+                VoiceRun[] runOut = new VoiceRun[1];
+                if (voiceService(session::stopped, deadline, false, run -> runOut[0] = run, DOT_SERVICE)
+                        == VoiceService.ACTIVE) {
+                    session.ownedVoiceRun = runOut[0];
+                    if (session.stopped()) return 0;
+                    if (ready.getAsBoolean()) {
+                        diag.tVoiceSvc = nowMillis() - diag.t0;
+                        if (testOnly) {
+                            session.reason = "TEST_COMPLETE";
+                            return 0;
+                        }
+                        if (!session.activateDot()) return 0;
+                        return keepDotAlive(session, diag, diagSink);
+                    }
+                    if (movedToUnlockedMain(session)) {
+                        session.reason = "HANDOFF_TO_MAIN_DISPLAY";
+                        return 0;
+                    }
+                }
+                ui.waitChange(seq, 45);
+                continue;
+            }
+            ui.waitChange(seq, 100);
+        }
+        return 1;
+    }
+
+    static boolean noChatGptVoiceServices(String dump) {
+        return dump.contains("ACTIVITY MANAGER SERVICES") && !dump.contains("DUMP TIMEOUT")
+                && !dump.contains("Permission Denial") && !dump.contains(VOICE_SERVICE) && !dump.contains(DOT_SERVICE);
+    }
+
+    static Boolean allChatGptVoiceServicesIdle(List<String> user0Components, int totalCount) {
+        if (user0Components == null || user0Components.isEmpty() || totalCount <= 0 || totalCount >= MAX_RUNNING_SERVICES) return null;
+        for (String component : user0Components) {
+            if (serviceComponent(component, VOICE_SERVICE) || serviceComponent(component, DOT_SERVICE)) {
+                return Boolean.FALSE;
+            }
+        }
+        return Boolean.TRUE;
+    }
+
+    private static boolean idleForDot(BooleanSupplier stopped) {
+        if (stopped.getAsBoolean()) return false;
+        // Prefer one consistent Binder snapshot when non-empty and untruncated; fall back to dumpsys otherwise.
+        try {
+            Object am = getIActivityManager();
+            if (sAmGetServices != null) {
+                Object list = sAmGetServices.invoke(am, MAX_RUNNING_SERVICES, 0);
+                if (list instanceof List) {
+                    List<?> items = (List<?>) list;
+                    int total = items.size();
+                    if (total > 0 && total < MAX_RUNNING_SERVICES) {
+                        List<String> user0Components = new ArrayList<>();
+                        for (Object item : items) {
+                            if (item == null || RunningServiceFields.UID.getInt(item) / 100000 != 0) continue;
+                            user0Components.add(String.valueOf(RunningServiceFields.COMPONENT.get(item)));
+                        }
+                        Boolean idle = allChatGptVoiceServicesIdle(user0Components, total);
+                        if (idle != null) return idle;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        CommandResult dump = execOut(stopped, nowMillis() + 1500, "dumpsys", "-t", "1", "activity", "services", CHATGPT_PKG);
+        return dump.ok() && noChatGptVoiceServices(dump.output);
+    }
+
+    static boolean dotMicRunning(String output) {
+        for (String line : output.split("\n")) {
+            if (line.trim().startsWith("RECORD_AUDIO:") && line.contains("(running)")) return true;
+        }
+        return false;
+    }
+
+    static boolean isSafeDotKwsPayload(File dir, File dex) {
+        return dir != null && dex != null && dir.isDirectory() && !Files.isSymbolicLink(dir.toPath())
+                && dex.isFile() && dex.length() > 0 && !Files.isSymbolicLink(dex.toPath());
+    }
+
+    static boolean consumeListenerReady(InputStream in, boolean alreadyListening) throws IOException {
+        if (in == null) return alreadyListening;
+        boolean ready = alreadyListening;
+        int remaining = Math.min(in.available(), 512);
+        while (remaining > 0) {
+            int b = in.read();
+            if (b < 0) break;
+            if (b == 'R') ready = true;
+            remaining--;
+        }
+        return ready;
+    }
+
+    private static void closeQuietly(java.io.Closeable c) {
+        if (c != null) {
+            try { c.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    static void stopDotListener(Process listener) {
+        if (listener == null) return;
+        closeQuietly(listener.getOutputStream());
+        boolean interrupted = Thread.interrupted();
+        try {
+            if (listener.isAlive()) {
+                try { listener.waitFor(250, TimeUnit.MILLISECONDS); }
+                catch (InterruptedException e) { interrupted = true; }
+            }
+            if (listener.isAlive()) {
+                listener.destroyForcibly();
+                try { listener.waitFor(500, TimeUnit.MILLISECONDS); }
+                catch (InterruptedException e) { interrupted = true; }
+            }
+        } finally {
+            closeQuietly(listener.getInputStream());
+            closeQuietly(listener.getErrorStream());
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void dotStatus(VscreenSession session, String reason) {
+        try { session.publishDotStatus(reason); } catch (IOException e) { log("DOT_STATUS_FAILED"); }
+    }
+
+    private static int keepDotAlive(VscreenSession session, FreshDiag diag, Consumer<String> sink) throws InterruptedException, IOException {
+        File dir = new File("/data/local/tmp/breeno-dot-kws");
+        File dex = new File(dir, "classes.dex");
+        Process listener = null;
+        try {
+            if (isSafeDotKwsPayload(dir, dex) && !new File(dir, "disabled").exists()) {
+                ProcessBuilder pb = new ProcessBuilder("/system/bin/app_process64", "/system/bin",
+                        "DotHangup$Gated", Integer.toString(session.pid)).directory(dir);
+                pb.environment().put("CLASSPATH", dex.getPath());
+                pb.environment().put("LD_LIBRARY_PATH", dir.getPath());
+                pb.redirectError(new File("/dev/null"));
+                listener = pb.start();
+                boolean authorized = false;
+                long ringStart = nowMillis(), until = ringStart + 45000;
+                while (!session.stopped() && listener.isAlive() && nowMillis() < until) {
+                    VoiceRun[] observed = new VoiceRun[1];
+                    VoiceService state = voiceService(session::stopped, until, false, run -> observed[0] = run, DOT_SERVICE);
+                    if (state == VoiceService.INACTIVE) {
+                        observed[0] = null;
+                        VoiceService verified = voiceService(session::stopped, Math.min(until, nowMillis() + 850), true,
+                                run -> observed[0] = run, DOT_SERVICE);
+                        if (verified == VoiceService.INACTIVE) {
+                            session.reason = "VOICE_ENDED";
+                            return 0;
+                        }
+                        if (verified == VoiceService.ACTIVE && !session.ownedVoiceRun.sameRun(observed[0])) {
+                            session.reason = "DOT_SESSION_REPLACED";
+                            return 0;
+                        }
+                        state = verified;
+                    }
+                    if (state == VoiceService.ACTIVE && !session.ownedVoiceRun.sameRun(observed[0])) {
+                        session.reason = "DOT_SESSION_REPLACED";
+                        return 0;
+                    }
+                    if (movedToUnlockedMain(session)) {
+                        session.reason = "HANDOFF_TO_MAIN_DISPLAY";
+                        return 0;
+                    }
+                    CommandResult mic = execOut(session::stopped, Math.min(until, nowMillis() + 850),
+                            "cmd", "appops", "get", CHATGPT_PKG, "RECORD_AUDIO");
+                    if (mic.ok() && dotMicRunning(mic.output)) {
+                        if (movedToUnlockedMain(session)) {
+                            session.reason = "HANDOFF_TO_MAIN_DISPLAY";
+                            return 0;
+                        }
+                        observed[0] = null;
+                        VoiceService recheck = voiceService(session::stopped, Math.min(until, nowMillis() + 850), false,
+                                run -> observed[0] = run, DOT_SERVICE);
+                        if (session.stopped()) return 0;
+                        if (recheck == VoiceService.ACTIVE && !session.ownedVoiceRun.sameRun(observed[0])) {
+                            session.reason = "DOT_SESSION_REPLACED";
+                            return 0;
+                        }
+                        if (recheck == VoiceService.INACTIVE) {
+                            observed[0] = null;
+                            VoiceService verified = voiceService(session::stopped, Math.min(until, nowMillis() + 850), true,
+                                    run -> observed[0] = run, DOT_SERVICE);
+                            if (verified == VoiceService.INACTIVE) {
+                                session.reason = "VOICE_ENDED";
+                                return 0;
+                            }
+                            if (verified == VoiceService.ACTIVE && !session.ownedVoiceRun.sameRun(observed[0])) {
+                                session.reason = "DOT_SESSION_REPLACED";
+                                return 0;
+                            }
+                            recheck = verified;
+                        }
+                        if (recheck == VoiceService.ACTIVE && session.ownedVoiceRun.sameRun(observed[0]) && !session.stopped()) {
+                            listener.getOutputStream().write('M');
+                            listener.getOutputStream().flush();
+                            authorized = true;
+                            if (sink != null) sink.accept("DOT_TIMING tap=" + diag.tapDone + " service=" + diag.tVoiceSvc
+                                    + " micObserved=" + (nowMillis() - diag.t0) + "ms");
+                            break;
+                        }
+                        // An inconclusive probe uses the same bounded retry as a pending microphone.
+                    }
+                    long elapsed = nowMillis() - ringStart;
+                    if (elapsed > 12000 && "DOT_CALL_STARTED".equals(session.reason))
+                        dotStatus(session, "DOT_WAITING_MIC");
+                    long retryAt = nowMillis() + (elapsed < 8000 ? 180 : 800);
+                    while (!session.stopped() && listener.isAlive() && nowMillis() < retryAt) {
+                        Thread.sleep(Math.min(100, remainingMillis(retryAt)));
+                    }
+                }
+                if (session.stopped()) return 0;
+                if (!authorized) {
+                    stopDotListener(listener);
+                    listener = null;
+                }
+            }
+            if (listener == null && !session.stopped()) dotStatus(session, "DOT_MANUAL_ONLY");
+            return keepVscreenAlive(session, listener);
+        } catch (IOException | RuntimeException failure) {
+            log("DOT_LISTENER_UNAVAILABLE: " + failure.getClass().getSimpleName());
+            stopDotListener(listener);
+            listener = null;
+            if (!session.stopped()) dotStatus(session, "DOT_MANUAL_ONLY");
+            return keepVscreenAlive(session);
+        } finally {
+            stopDotListener(listener);
+        }
+    }
+
+    private static int keepVscreenAlive(VscreenSession session) throws InterruptedException, IOException {
+        return keepVscreenAlive(session, null);
+    }
+
+    private static int keepVscreenAlive(VscreenSession session, Process listener) throws InterruptedException, IOException {
         int inactive = 0;
+        boolean listening = false;
         for (int ticks = 0; !session.stopped(); ticks++) {
-            if (ticks == 10) {
+            int checkTicks = listener != null ? 5 : 10;
+            if (listener != null) {
+                boolean nextListening = consumeListenerReady(listener.getInputStream(), listening);
+                if (!listening && nextListening) {
+                    listening = true;
+                    dotStatus(session, "DOT_LISTENING");
+                }
+                if (!listener.isAlive()) {
+                    int exitCode = listener.exitValue();
+                    stopDotListener(listener);
+                    listener = null;
+                    if (session.stopped()) return 0;
+                    if (session.ownedVoiceRun != null && movedToUnlockedMain(session)) {
+                        session.reason = "HANDOFF_TO_MAIN_DISPLAY";
+                        return 0;
+                    }
+                    if (session.ownedVoiceRun != null && DOT_SERVICE.equals(session.serviceName)) {
+                        VoiceRun[] current = new VoiceRun[1];
+                        VoiceService state = voiceService(session::stopped, nowMillis() + 850, true,
+                                run -> current[0] = run, session.serviceName);
+                        if (state == VoiceService.ACTIVE && !session.ownedVoiceRun.sameRun(current[0])) {
+                            session.reason = "DOT_SESSION_REPLACED";
+                            return 0;
+                        }
+                        if (state == VoiceService.INACTIVE) {
+                            session.reason = "VOICE_ENDED";
+                            return 0;
+                        }
+                    }
+                    if (exitCode == 42 && session.ownedVoiceRun != null) {
+                        session.reason = "DOT_VOICE_HANGUP";
+                        return 0;
+                    }
+                    dotStatus(session, "DOT_MANUAL_ONLY");
+                    checkTicks = 10;
+                }
+            }
+            if (ticks >= checkTicks) {
                 ticks = 0;
                 if (session.ownedVoiceRun != null && movedToUnlockedMain(session)) {
                     session.reason = "HANDOFF_TO_MAIN_DISPLAY";
                     return 0;
                 }
-                if (voiceService(session::stopped) == VoiceService.INACTIVE) {
+                VoiceRun[] current = new VoiceRun[1];
+                VoiceService state = voiceService(session::stopped, nowMillis() + 1500, true, run -> current[0] = run, session.serviceName);
+                if (state == VoiceService.ACTIVE && DOT_SERVICE.equals(session.serviceName)
+                        && session.ownedVoiceRun != null && !session.ownedVoiceRun.sameRun(current[0])) {
+                    session.reason = "DOT_SESSION_REPLACED";
+                    return 0;
+                }
+                if (state == VoiceService.INACTIVE) {
                     if (++inactive >= 2) {
                         session.reason = "VOICE_ENDED";
                         return 0;
                     }
+                    // Recheck quickly (600 ms) so a dead call stops mic capture promptly without waiting a full cycle.
+                    ticks = Math.max(0, checkTicks - 3);
                 } else {
                     inactive = 0;
                 }
@@ -2881,7 +3323,7 @@ public class VDisplayHelper {
             if (displayState(0) != 2 || !ownedTaskMovedToMain(session.launchedTask, taskIds(0, true),
                     taskIds(session.display, true)) || !isMainScreenUnlocked(session::stopped)) return false;
             VoiceRun[] running = new VoiceRun[1];
-            return voiceService(session::stopped, nowMillis() + 850, false, run -> running[0] = run) == VoiceService.ACTIVE
+            return voiceService(session::stopped, nowMillis() + 850, false, run -> running[0] = run, session.serviceName) == VoiceService.ACTIVE
                     && session.ownedVoiceRun.sameRun(running[0]) && !session.stopped();
         } catch (Exception e) {
             return false;
@@ -2909,6 +3351,7 @@ public class VDisplayHelper {
                 case "gemini_session":
                 case "chatgpt_voice":
                 case "chatgpt_vscreen":
+                case "dot_call":
                 case "off":
                     return val;
                 case "gemini":
@@ -3283,8 +3726,9 @@ public class VDisplayHelper {
             return true;
         }
 
-        private boolean invokeVoiceSessionFast(String targetPkg) {
-            if (!ensureAssistantRoleFast(targetPkg)) return false;
+        private boolean invokeVoiceSessionFast(String targetPkg, long micReadyAt) {
+            boolean roleReady = ensureAssistantRoleFast(targetPkg);
+            if (!awaitHandoff(micReadyAt, () -> sStopRequested) || !roleReady) return false;
             boolean ok = invokeVoiceSessionWithRepair(targetPkg, new VoiceSessionOps() {
                 @Override public boolean isActiveFor(String pkg) { return isActiveVoiceServiceFor(pkg); }
                 @Override public boolean showSession() { return showVoiceSessionOnce(); }
@@ -3315,19 +3759,21 @@ public class VDisplayHelper {
             VscreenSession cur = activeVscreen.get();
             if (cur == null) return "VDISPLAY_IDLE";
             if (cur.isDone()) {
-                if (!"HANGUP_UNCONFIRMED".equals(cur.reason)) return "VDISPLAY_IDLE";
-                if (!cur.resourcesReleased) cur.releaseResources();
-                if (!cur.resourcesReleased) return "VDISPLAY_STOP_UNCONFIRMED";
-                if (sStopRequested || voiceService(NEVER_STOP, nowMillis() + 850) != VoiceService.INACTIVE) {
-                    return "VDISPLAY_STOP_UNCONFIRMED";
+                synchronized (cur) {
+                    if (!"HANGUP_UNCONFIRMED".equals(cur.reason)) return "VDISPLAY_IDLE";
+                    if (!cur.resourcesReleased) cur.releaseResources();
+                    if (!cur.resourcesReleased) return "VDISPLAY_STOP_UNCONFIRMED";
+                    if (sStopRequested || voiceService(NEVER_STOP, nowMillis() + 850, true, null, cur.serviceName) != VoiceService.INACTIVE) {
+                        return "VDISPLAY_STOP_UNCONFIRMED";
+                    }
+                    cur.reason = "STOP_REQUESTED";
+                    if (!cur.publishCleanup("ENDED")) {
+                        cur.reason = "HANGUP_UNCONFIRMED";
+                        return "VDISPLAY_STOP_UNCONFIRMED";
+                    }
+                    activeVscreen.compareAndSet(cur, null);
+                    return "VDISPLAY_STOPPED";
                 }
-                cur.reason = "STOP_REQUESTED";
-                if (!cur.publishCleanup("ENDED")) {
-                    cur.reason = "HANGUP_UNCONFIRMED";
-                    return "VDISPLAY_STOP_UNCONFIRMED";
-                }
-                activeVscreen.compareAndSet(cur, null);
-                return "VDISPLAY_STOPPED";
             }
             cur.requestStop();
             boolean done = false;
@@ -3397,7 +3843,7 @@ public class VDisplayHelper {
 
                     boolean earlyPmsWakeup = "voice_pms_wakeup".equals(reasonTag);
                     long breenoDelayMs = earlyPmsWakeup ? 100L : 0L;
-                    boolean vscreenTarget = "chatgpt_vscreen".equals(target);
+                    boolean vscreenTarget = "chatgpt_vscreen".equals(target) || "dot_call".equals(target);
                     String triggerLog = "命中 [" + reasonTag + ":" + screenState + "] -> 停止小布并拉起 "
                             + target + " (delay=" + cfg.handoffDelay + "s)";
                     if (!vscreenTarget) logMain(triggerLog);
@@ -3406,16 +3852,16 @@ public class VDisplayHelper {
                         VscreenSession cur = activeVscreen.get();
                         if (cur != null && cur.isDone() && "HANGUP_UNCONFIRMED".equals(cur.reason)) {
                             if ("VDISPLAY_STOP_UNCONFIRMED".equals(stopActiveVscreen())) {
-                                logMain("转发失败 (chatgpt_vscreen: 上一轮挂断未确认)");
+                                logMain("转发失败 (" + target + ": 上一轮挂断未确认)");
                                 return false;
                             }
                             cur = null;
                         }
                         if (cur != null && !cur.isDone()) {
-                            if (cur.cleanupStarted.get()) {
-                                // 上一轮正在清理，必须先确认结束，绝不重叠启动新虚拟屏
+                            if (cur.cleanupStarted.get() || cur.stopRequested.get()) {
+                                // 上一轮正在清理或已被请求停止，必须先确认结束，绝不重叠启动新虚拟屏
                                 if ("VDISPLAY_STOP_UNCONFIRMED".equals(stopActiveVscreen())) {
-                                    logMain("转发失败 (chatgpt_vscreen: 上一轮挂断未确认)");
+                                    logMain("转发失败 (" + target + ": 上一轮挂断未确认)");
                                     return false;
                                 }
                             } else if (cur.inGracePeriod()) {
@@ -3426,8 +3872,9 @@ public class VDisplayHelper {
                                 forceStopPackageFast(SPEECH_ASSIST_PKG, () -> sStopRequested);
                                 logMain("再次触发 -> 结束虚拟屏（" + cur.state + "）");
                                 String stopRes = stopActiveVscreen();
-                                logMain("转发完成 (chatgpt_vscreen)");
-                                return !"VDISPLAY_STOP_UNCONFIRMED".equals(stopRes);
+                                boolean stoppedOk = !"VDISPLAY_STOP_UNCONFIRMED".equals(stopRes);
+                                logMain((stoppedOk ? "转发完成 (" : "转发失败 (") + target + ")");
+                                return stoppedOk;
                             }
                         }
                     }
@@ -3439,7 +3886,8 @@ public class VDisplayHelper {
                     } catch (Throwable ignored) {}
 
                     if (vscreenTarget) {
-                        final String vmode = "voice_xhigh".equals(cfg.voiceXhighMode) ? "voice_xhigh" : "app_xhigh";
+                        final String vmode = "dot_call".equals(target) ? target :
+                                "voice_xhigh".equals(cfg.voiceXhighMode) ? "voice_xhigh" : "app_xhigh";
                         int[] spec = resolveVirtualDisplaySpec(0, 0, 0);
                         final long gen;
                         synchronized (sessionGenSeq) { gen = sessionGenSeq.incrementAndGet(); }
@@ -3486,10 +3934,10 @@ public class VDisplayHelper {
                         if (launchFinished) logMain(triggerLog);
                         if (!launchFinished || !next.launchSucceeded) {
                             next.requestStop();
-                            logMain("转发失败 (chatgpt_vscreen)");
+                            logMain("转发失败 (" + target + ")");
                             return false;
                         }
-                        logMain("转发完成 (chatgpt_vscreen)");
+                        logMain("转发完成 (" + target + ")");
                         return true;
                     }
 
@@ -3498,34 +3946,36 @@ public class VDisplayHelper {
                         logMain("转发失败 (" + target + ")");
                         return false;
                     }
-                    if (breenoDelayMs > 0) Thread.sleep(breenoDelayMs);
+                    if (!awaitHandoff(triggerStartMs + breenoDelayMs, () -> sStopRequested)) return false;
                     if (!forceStopPackageFast(SPEECH_ASSIST_PKG, () -> sStopRequested)) {
                         logMain("转发失败 (" + target + ": 停止小布失败)");
                         return false;
                     }
-                    long delayMs = Math.round(cfg.handoffDelay * 1000.0);
-                    if (delayMs > 0) Thread.sleep(delayMs);
+                    long micReadyAt = nowMillis() + Math.round(cfg.handoffDelay * 1000.0);
 
                     boolean ok = true;
                     if ("chatgpt_session".equals(target)) {
-                        if (!invokeVoiceSessionFast(CHATGPT_PKG)) {
+                        if (!invokeVoiceSessionFast(CHATGPT_PKG, micReadyAt)) {
+                            if (sStopRequested || Thread.currentThread().isInterrupted()) return false;
                             ok = startChatGpt(0, VOICE_URL, () -> sStopRequested);
                         }
                     } else if ("gemini_session".equals(target)) {
-                        if (!invokeVoiceSessionFast(GOOGLE_ASSIST_PKG)) {
+                        if (!invokeVoiceSessionFast(GOOGLE_ASSIST_PKG, micReadyAt)) {
+                            if (sStopRequested || Thread.currentThread().isInterrupted()) return false;
                             ok = startActivityDirect(0, "com.google.android.apps.bard",
                                     "com.google.android.apps.bard.shellapp.BardEntryPointActivity", null)
                                     || execOut(() -> sStopRequested, "cmd", "activity", "start-activity", "-n", GEMINI_ENTRY_COMPONENT).ok();
                         }
                     } else if ("chatgpt_voice".equals(target)) {
                         if ("off".equals(cfg.voiceXhighMode)) {
+                            if (!awaitHandoff(micReadyAt, () -> sStopRequested)) return false;
                             ok = startChatGpt(0, VOICE_URL, () -> sStopRequested);
                         } else {
                             final boolean appMode = "app_xhigh".equals(cfg.voiceXhighMode);
                             final AtomicBoolean flowCancel = new AtomicBoolean(false);
                             activeMainFlowCancel.set(flowCancel);
                             Thread worker = new Thread(() -> {
-                                int rc = runMainDisplayFlow(appMode, flowCancel::get, false);
+                                int rc = runMainDisplayFlow(appMode, flowCancel::get, false, micReadyAt);
                                 logMain("ChatGPT 全屏辅助操作结束（" + cfg.voiceXhighMode + ", rc=" + rc + "）");
                             }, "b2c-main-xhigh");
                             worker.setDaemon(true);
